@@ -7,13 +7,22 @@ use cpal::{SampleFormat, Stream};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::analysis::loader::TrackData;
-use crate::audio::deck::{Deck, DeckId};
+use crate::audio::deck::{Deck, DeckId, LoopState, NUM_HOT_CUES};
 use crate::audio::dsp::OnePoleSmoother;
+use crate::audio::sampler::Sampler;
 
 const CMD_QUEUE_CAPACITY: usize = 256;
 const TRASH_QUEUE_CAPACITY: usize = 32;
 const CROSSFADER_SMOOTH_MS: f64 = 6.0;
 const MASTER_SMOOTH_MS: f64 = 6.0;
+const CUE_MIX_SMOOTH_MS: f64 = 6.0;
+
+/// Output routing mode (supports headphone pre-cueing on single stereo output via splitter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputRoutingMode {
+    StereoMaster,
+    SplitMono,
+}
 
 /// Lock-free commands sent from the UI thread to the real-time audio callback.
 pub enum AudioCommand {
@@ -53,12 +62,45 @@ pub enum AudioCommand {
         mid: bool,
         high: bool,
     },
+    SetFilter {
+        deck: DeckId,
+        value: f32,
+    },
     SetCrossfader(f32),
+    SetCrossfaderCurve(CrossfaderCurve),
     SetMasterGain(f32),
+    SetRoutingMode(OutputRoutingMode),
+    SetDeckPfl {
+        deck: DeckId,
+        enabled: bool,
+    },
+    SetCueMix(f32),
+    HotCueTrigger {
+        deck: DeckId,
+        slot: usize,
+    },
+    HotCueClear {
+        deck: DeckId,
+        slot: usize,
+    },
+    SetAutoLoop {
+        deck: DeckId,
+        beats: f32,
+    },
+    LoopHalve(DeckId),
+    LoopDouble(DeckId),
+    ExitLoop(DeckId),
+    SamplerLoad {
+        slot: usize,
+        track: Arc<TrackData>,
+    },
+    SamplerTrigger(usize),
+    SamplerStopAll,
+    SamplerSetVolume(f32),
 }
 
 /// Wait-free atomic telemetry published by the audio thread for the UI thread.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SharedTelemetry {
     pos_a: AtomicU64,
     pos_b: AtomicU64,
@@ -69,6 +111,39 @@ pub struct SharedTelemetry {
     peak_a: AtomicU32,
     peak_b: AtomicU32,
     peak_master: AtomicU32,
+    loop_active_a: AtomicBool,
+    loop_active_b: AtomicBool,
+    loop_start_a: AtomicU64,
+    loop_start_b: AtomicU64,
+    loop_end_a: AtomicU64,
+    loop_end_b: AtomicU64,
+    hot_cues_a: [AtomicU64; NUM_HOT_CUES],
+    hot_cues_b: [AtomicU64; NUM_HOT_CUES],
+}
+
+impl Default for SharedTelemetry {
+    fn default() -> Self {
+        let nan_bits = f64::NAN.to_bits();
+        Self {
+            pos_a: AtomicU64::new(0),
+            pos_b: AtomicU64::new(0),
+            cue_a: AtomicU64::new(0),
+            cue_b: AtomicU64::new(0),
+            playing_a: AtomicBool::new(false),
+            playing_b: AtomicBool::new(false),
+            peak_a: AtomicU32::new(0),
+            peak_b: AtomicU32::new(0),
+            peak_master: AtomicU32::new(0),
+            loop_active_a: AtomicBool::new(false),
+            loop_active_b: AtomicBool::new(false),
+            loop_start_a: AtomicU64::new(0),
+            loop_start_b: AtomicU64::new(0),
+            loop_end_a: AtomicU64::new(0),
+            loop_end_b: AtomicU64::new(0),
+            hot_cues_a: std::array::from_fn(|_| AtomicU64::new(nan_bits)),
+            hot_cues_b: std::array::from_fn(|_| AtomicU64::new(nan_bits)),
+        }
+    }
 }
 
 impl SharedTelemetry {
@@ -107,13 +182,40 @@ impl SharedTelemetry {
         f32::from_bits(self.peak_master.load(Ordering::Relaxed))
     }
 
+    pub fn loop_state(&self, deck: DeckId) -> LoopState {
+        match deck {
+            DeckId::A => LoopState {
+                active: self.loop_active_a.load(Ordering::Relaxed),
+                start_frame: f64::from_bits(self.loop_start_a.load(Ordering::Relaxed)),
+                end_frame: f64::from_bits(self.loop_end_a.load(Ordering::Relaxed)),
+                beats: 0.0,
+            },
+            DeckId::B => LoopState {
+                active: self.loop_active_b.load(Ordering::Relaxed),
+                start_frame: f64::from_bits(self.loop_start_b.load(Ordering::Relaxed)),
+                end_frame: f64::from_bits(self.loop_end_b.load(Ordering::Relaxed)),
+                beats: 0.0,
+            },
+        }
+    }
+
+    pub fn hot_cues(&self, deck: DeckId) -> [Option<f64>; NUM_HOT_CUES] {
+        let slots = match deck {
+            DeckId::A => &self.hot_cues_a,
+            DeckId::B => &self.hot_cues_b,
+        };
+        std::array::from_fn(|i| {
+            let val = f64::from_bits(slots[i].load(Ordering::Relaxed));
+            if val.is_finite() {
+                Some(val)
+            } else {
+                None
+            }
+        })
+    }
+
     #[inline]
-    fn store(
-        &self,
-        deck_a: &Deck,
-        deck_b: &Deck,
-        peak_master: f32,
-    ) {
+    fn store(&self, deck_a: &Deck, deck_b: &Deck, peak_master: f32) {
         self.pos_a
             .store(deck_a.position().to_bits(), Ordering::Relaxed);
         self.pos_b
@@ -132,6 +234,27 @@ impl SharedTelemetry {
             .store(deck_b.peak_meter().to_bits(), Ordering::Relaxed);
         self.peak_master
             .store(peak_master.to_bits(), Ordering::Relaxed);
+
+        let la = deck_a.loop_state();
+        self.loop_active_a.store(la.active, Ordering::Relaxed);
+        self.loop_start_a
+            .store(la.start_frame.to_bits(), Ordering::Relaxed);
+        self.loop_end_a
+            .store(la.end_frame.to_bits(), Ordering::Relaxed);
+
+        let lb = deck_b.loop_state();
+        self.loop_active_b.store(lb.active, Ordering::Relaxed);
+        self.loop_start_b
+            .store(lb.start_frame.to_bits(), Ordering::Relaxed);
+        self.loop_end_b
+            .store(lb.end_frame.to_bits(), Ordering::Relaxed);
+
+        for i in 0..NUM_HOT_CUES {
+            let va = deck_a.hot_cue(i).unwrap_or(f64::NAN).to_bits();
+            let vb = deck_b.hot_cue(i).unwrap_or(f64::NAN).to_bits();
+            self.hot_cues_a[i].store(va, Ordering::Relaxed);
+            self.hot_cues_b[i].store(vb, Ordering::Relaxed);
+        }
     }
 }
 
@@ -194,8 +317,12 @@ pub fn crossfader_gains(x: f32) -> (f32, f32) {
 struct RtMixerState {
     deck_a: Deck,
     deck_b: Deck,
+    sampler: Sampler,
     crossfader: OnePoleSmoother,
+    crossfader_curve: CrossfaderCurve,
     master_gain: OnePoleSmoother,
+    routing_mode: OutputRoutingMode,
+    cue_mix: OnePoleSmoother,
     master_peak: f32,
     peak_decay: f32,
     cmd_rx: Consumer<AudioCommand>,
@@ -214,8 +341,12 @@ impl RtMixerState {
         Self {
             deck_a: Deck::new(fs),
             deck_b: Deck::new(fs),
+            sampler: Sampler::new(fs),
             crossfader: OnePoleSmoother::new(0.0, CROSSFADER_SMOOTH_MS, fs),
+            crossfader_curve: CrossfaderCurve::ConstantPower,
             master_gain: OnePoleSmoother::new(1.0, MASTER_SMOOTH_MS, fs),
+            routing_mode: OutputRoutingMode::StereoMaster,
+            cue_mix: OnePoleSmoother::new(0.0, CUE_MIX_SMOOTH_MS, fs),
             master_peak: 0.0,
             peak_decay: (-1.0 / (0.15 * fs)).exp() as f32,
             cmd_rx,
@@ -260,8 +391,33 @@ impl RtMixerState {
                     mid,
                     high,
                 } => self.deck_mut(deck).set_eq_kills(low, mid, high),
+                AudioCommand::SetFilter { deck, value } => self.deck_mut(deck).set_filter(value),
                 AudioCommand::SetCrossfader(x) => self.crossfader.set_target(x.clamp(-1.0, 1.0)),
+                AudioCommand::SetCrossfaderCurve(curve) => self.crossfader_curve = curve,
                 AudioCommand::SetMasterGain(g) => self.master_gain.set_target(g.clamp(0.0, 1.5)),
+                AudioCommand::SetRoutingMode(mode) => self.routing_mode = mode,
+                AudioCommand::SetDeckPfl { deck, enabled } => self.deck_mut(deck).set_pfl(enabled),
+                AudioCommand::SetCueMix(mix) => self.cue_mix.set_target(mix.clamp(0.0, 1.0)),
+                AudioCommand::HotCueTrigger { deck, slot } => {
+                    self.deck_mut(deck).trigger_hot_cue(slot);
+                }
+                AudioCommand::HotCueClear { deck, slot } => {
+                    self.deck_mut(deck).clear_hot_cue(slot);
+                }
+                AudioCommand::SetAutoLoop { deck, beats } => {
+                    self.deck_mut(deck).set_auto_loop(beats);
+                }
+                AudioCommand::LoopHalve(deck) => self.deck_mut(deck).halve_loop(),
+                AudioCommand::LoopDouble(deck) => self.deck_mut(deck).double_loop(),
+                AudioCommand::ExitLoop(deck) => self.deck_mut(deck).exit_loop(),
+                AudioCommand::SamplerLoad { slot, track } => {
+                    if let Some(old_track) = self.sampler.load_pad(slot, track) {
+                        let _ = self.trash_tx.push(old_track);
+                    }
+                }
+                AudioCommand::SamplerTrigger(slot) => self.sampler.trigger_pad(slot),
+                AudioCommand::SamplerStopAll => self.sampler.stop_all(),
+                AudioCommand::SamplerSetVolume(vol) => self.sampler.set_volume(vol),
             }
         }
     }
@@ -275,32 +431,52 @@ impl RtMixerState {
     }
 
     #[inline]
-    fn next_master_frame(&mut self) -> (f32, f32) {
+    fn next_output_frame(&mut self) -> (f32, f32) {
         let (la, ra) = self.deck_a.next_frame();
         let (lb, rb) = self.deck_b.next_frame();
+        let (sl, sr) = self.sampler.next_frame();
 
         let xf = self.crossfader.next();
-        let (ga, gb) = crossfader_gains(xf);
+        let (ga, gb) = crossfader_gains_with_curve(xf, self.crossfader_curve);
         let mg = self.master_gain.next();
 
-        let out_l = ((la * ga + lb * gb) * mg).tanh();
-        let out_r = ((ra * ga + rb * gb) * mg).tanh();
+        let master_l = ((la * ga + lb * gb + sl) * mg).tanh();
+        let master_r = ((ra * ga + rb * gb + sr) * mg).tanh();
 
-        let level = out_l.abs().max(out_r.abs());
+        let level = master_l.abs().max(master_r.abs());
         if level > self.master_peak {
             self.master_peak = level;
         } else {
             self.master_peak *= self.peak_decay;
         }
 
-        (out_l, out_r)
+        match self.routing_mode {
+            OutputRoutingMode::StereoMaster => (master_l, master_r),
+            OutputRoutingMode::SplitMono => {
+                let master_mono = (master_l + master_r) * 0.5;
+                let pfl_a = if self.deck_a.is_pfl() {
+                    (la + ra) * 0.5
+                } else {
+                    0.0
+                };
+                let pfl_b = if self.deck_b.is_pfl() {
+                    (lb + rb) * 0.5
+                } else {
+                    0.0
+                };
+                let cue_bus = (pfl_a + pfl_b).tanh();
+                let mix = self.cue_mix.next();
+                let headphones = (cue_bus * (1.0 - mix) + master_mono * mix).tanh();
+                (master_mono, headphones)
+            }
+        }
     }
 
     fn process_buffer<T: OutputSample>(&mut self, output: &mut [T], channels: usize) {
         self.drain_commands();
         let ch = channels.max(1);
         for frame in output.chunks_mut(ch) {
-            let (l, r) = self.next_master_frame();
+            let (l, r) = self.next_output_frame();
             if ch == 1 {
                 frame[0] = T::from_f32((l + r) * 0.5);
             } else {
@@ -406,6 +582,7 @@ impl AudioEngine {
         let mut rt_state = RtMixerState::new(sample_rate as f64, cmd_rx, trash_tx, telemetry);
         rt_state.deck_a.set_output_sample_rate(sample_rate as f64);
         rt_state.deck_b.set_output_sample_rate(sample_rate as f64);
+        rt_state.sampler.set_output_sample_rate(sample_rate as f64);
 
         let err_fn = |_err: cpal::StreamError| {
             // Avoid stderr locking or allocations from audio error callbacks.
@@ -507,5 +684,57 @@ mod tests {
         assert_eq!(crossfader_gains_with_curve(-1.0, CrossfaderCurve::Cut), (1.0, 0.0));
         assert_eq!(crossfader_gains_with_curve(0.0, CrossfaderCurve::Cut), (1.0, 1.0));
         assert_eq!(crossfader_gains_with_curve(1.0, CrossfaderCurve::Cut), (0.0, 1.0));
+    }
+
+    #[test]
+    fn test_split_mono_routing_isolates_master_and_cue() {
+        use std::f32::consts::PI;
+        use std::path::PathBuf;
+
+        let fs = 48_000u32;
+        let frames = 4096usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = ((2.0 * PI * 440.0 * i as f32 / fs as f32).sin() * 20000.0) as i16;
+            samples.push(s);
+            samples.push(s);
+        }
+        let track = Arc::new(TrackData {
+            samples: Arc::from(samples),
+            sample_rate: fs,
+            total_frames: frames,
+            duration_secs: frames as f64 / fs as f64,
+            title: "Tone".to_string(),
+            path: PathBuf::new(),
+            waveform: Vec::new(),
+            bpm: Some(120.0),
+        });
+
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(32);
+        let (trash_tx, _trash_rx) = RingBuffer::<Arc<TrackData>>::new(8);
+        let telemetry = Arc::new(SharedTelemetry::default());
+        let mut rt = RtMixerState::new(fs as f64, cmd_rx, trash_tx, telemetry);
+
+        // Load and play Deck B, keep crossfader hard left (-1.0) so Deck B is muted in Master,
+        // enable PFL on Deck B, and enable SplitMono with cue_mix = 0.0 (pure cue in headphones).
+        assert!(cmd_tx.push(AudioCommand::LoadTrack { deck: DeckId::B, track }).is_ok());
+        assert!(cmd_tx.push(AudioCommand::TogglePlay(DeckId::B)).is_ok());
+        assert!(cmd_tx.push(AudioCommand::SetCrossfader(-1.0)).is_ok());
+        assert!(cmd_tx.push(AudioCommand::SetDeckPfl { deck: DeckId::B, enabled: true }).is_ok());
+        assert!(cmd_tx.push(AudioCommand::SetRoutingMode(OutputRoutingMode::SplitMono)).is_ok());
+        assert!(cmd_tx.push(AudioCommand::SetCueMix(0.0)).is_ok());
+
+        let mut buf = vec![0.0f32; 4096 * 2];
+        rt.process_buffer(&mut buf, 2);
+
+        let mut l_energy = 0.0f32;
+        let mut r_energy = 0.0f32;
+        for ch in buf.chunks_exact(2).skip(3072) {
+            l_energy += ch[0] * ch[0];
+            r_energy += ch[1] * ch[1];
+        }
+
+        assert!(l_energy < 1e-4, "Master L should be silent when crossfader is left, got {l_energy}");
+        assert!(r_energy > 1.0, "Headphone R should carry PFL Deck B, got {r_energy}");
     }
 }
