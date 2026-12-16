@@ -39,6 +39,21 @@ impl Biquad {
 
     /// 2nd-order low-pass filter (RBJ Audio EQ Cookbook).
     pub fn lowpass(sample_rate: f64, freq: f64, q: f64) -> Self {
+        let mut bq = Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        };
+        bq.update_lowpass(sample_rate, freq, q);
+        bq
+    }
+
+    /// Updates low-pass coefficients in-place while preserving filter delay state.
+    pub fn update_lowpass(&mut self, sample_rate: f64, freq: f64, q: f64) {
         let fs = sample_rate.max(1.0);
         let fc = freq.clamp(1.0, fs * 0.49);
         let w0 = 2.0 * PI * fc / fs;
@@ -52,11 +67,26 @@ impl Biquad {
         let a1 = -2.0 * cos_w0;
         let a2 = 1.0 - alpha;
 
-        Self::from_raw(b0, b1, b2, a0, a1, a2)
+        self.set_raw(b0, b1, b2, a0, a1, a2);
     }
 
     /// 2nd-order high-pass filter (RBJ Audio EQ Cookbook).
     pub fn highpass(sample_rate: f64, freq: f64, q: f64) -> Self {
+        let mut bq = Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        };
+        bq.update_highpass(sample_rate, freq, q);
+        bq
+    }
+
+    /// Updates high-pass coefficients in-place while preserving filter delay state.
+    pub fn update_highpass(&mut self, sample_rate: f64, freq: f64, q: f64) {
         let fs = sample_rate.max(1.0);
         let fc = freq.clamp(1.0, fs * 0.49);
         let w0 = 2.0 * PI * fc / fs;
@@ -70,7 +100,17 @@ impl Biquad {
         let a1 = -2.0 * cos_w0;
         let a2 = 1.0 - alpha;
 
-        Self::from_raw(b0, b1, b2, a0, a1, a2)
+        self.set_raw(b0, b1, b2, a0, a1, a2);
+    }
+
+    #[inline]
+    fn set_raw(&mut self, b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) {
+        let inv_a0 = 1.0 / a0;
+        self.b0 = b0 * inv_a0;
+        self.b1 = b1 * inv_a0;
+        self.b2 = b2 * inv_a0;
+        self.a1 = a1 * inv_a0;
+        self.a2 = a2 * inv_a0;
     }
 
     /// 2nd-order all-pass filter for crossover phase alignment.
@@ -327,6 +367,97 @@ impl ThreeBandEq {
     }
 }
 
+const FILTER_SMOOTH_MS: f64 = 10.0;
+const FILTER_Q: f64 = 0.9;
+const FILTER_DEADZONE: f32 = 0.015;
+const FILTER_WET_END: f32 = 0.04;
+
+/// Stereo Color-FX bipolar resonant filter (`-1.0` = LPF, `0.0` = bypass, `+1.0` = HPF).
+#[derive(Clone, Debug)]
+pub struct BipolarFilter {
+    left: Biquad,
+    right: Biquad,
+    sample_rate: f64,
+    value: OnePoleSmoother,
+    last_applied: f32,
+}
+
+impl BipolarFilter {
+    pub fn new(sample_rate: f64) -> Self {
+        let fs = sample_rate.max(1.0);
+        Self {
+            left: Biquad::lowpass(fs, 20_000.0, FILTER_Q),
+            right: Biquad::lowpass(fs, 20_000.0, FILTER_Q),
+            sample_rate: fs,
+            value: OnePoleSmoother::new(0.0, FILTER_SMOOTH_MS, fs),
+            last_applied: 0.0,
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f64) {
+        let fs = sample_rate.max(1.0);
+        self.sample_rate = fs;
+        self.value.set_time_ms(FILTER_SMOOTH_MS, fs);
+        self.last_applied = f32::NAN;
+        self.reset();
+    }
+
+    pub fn set_value(&mut self, value: f32) {
+        self.value.set_target(value.clamp(-1.0, 1.0));
+    }
+
+    pub fn reset(&mut self) {
+        self.left.reset();
+        self.right.reset();
+    }
+
+    fn update_coeffs(&mut self, v: f32) {
+        if v < 0.0 {
+            let t = (-v).clamp(0.0, 1.0) as f64;
+            let fc = 20_000.0 * (80.0 / 20_000.0_f64).powf(t);
+            self.left.update_lowpass(self.sample_rate, fc, FILTER_Q);
+            self.right.update_lowpass(self.sample_rate, fc, FILTER_Q);
+        } else {
+            let t = v.clamp(0.0, 1.0) as f64;
+            let fc = 20.0 * (12_000.0 / 20.0_f64).powf(t);
+            self.left.update_highpass(self.sample_rate, fc, FILTER_Q);
+            self.right.update_highpass(self.sample_rate, fc, FILTER_Q);
+        }
+        self.last_applied = v;
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let v = self.value.next();
+        let abs_v = v.abs();
+        if abs_v < FILTER_DEADZONE {
+            // Keep delay states clean while bypassed so re-engaging is click-free.
+            if self.last_applied != 0.0 {
+                self.reset();
+                self.last_applied = 0.0;
+            }
+            return (left, right);
+        }
+
+        if self.last_applied == 0.0
+            || self.last_applied.is_nan()
+            || (v.signum() != self.last_applied.signum())
+            || (v - self.last_applied).abs() > 0.002
+        {
+            if v.signum() != self.last_applied.signum() {
+                self.reset();
+            }
+            self.update_coeffs(v);
+        }
+
+        let wet_l = self.left.process(left as f64) as f32;
+        let wet_r = self.right.process(right as f64) as f32;
+        let mix = ((abs_v - FILTER_DEADZONE) / (FILTER_WET_END - FILTER_DEADZONE)).clamp(0.0, 1.0);
+        let dry = 1.0 - mix;
+        (left * dry + wet_l * mix, right * dry + wet_r * mix)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +589,63 @@ mod tests {
         let (z1, z2) = biquad.states();
         assert_eq!(z1, 0.0, "z1 should flush exactly to 0.0, got {z1:e}");
         assert_eq!(z2, 0.0, "z2 should flush exactly to 0.0, got {z2:e}");
+    }
+
+    #[test]
+    fn test_bipolar_filter_lpf_and_hpf() {
+        let fs = 48_000.0;
+        let total = 48_000;
+        let settle = 12_000;
+
+        let mut neutral = BipolarFilter::new(fs);
+        let mut in_comp = Vec::with_capacity(total);
+        let mut out_comp = Vec::with_capacity(total);
+        for n in 0..total {
+            let t = n as f64 / fs;
+            let x = (0.4 * (2.0 * PI * 100.0 * t).sin()
+                + 0.4 * (2.0 * PI * 8000.0 * t).sin()) as f32;
+            in_comp.push(x);
+            let (y, _) = neutral.process_stereo(x, x);
+            out_comp.push(y);
+        }
+        let neutral_diff = db_diff(rms(&out_comp[settle..]), rms(&in_comp[settle..]));
+        assert!(
+            neutral_diff.abs() <= 0.2,
+            "neutral bipolar filter altered gain: {neutral_diff:.4} dB"
+        );
+
+        let mut lpf = BipolarFilter::new(fs);
+        lpf.set_value(-0.8);
+        let mut in_hi = Vec::with_capacity(total);
+        let mut out_hi = Vec::with_capacity(total);
+        for n in 0..total {
+            let t = n as f64 / fs;
+            let x = (0.6 * (2.0 * PI * 8000.0 * t).sin()) as f32;
+            in_hi.push(x);
+            let (y, _) = lpf.process_stereo(x, x);
+            out_hi.push(y);
+        }
+        let lpf_atten = -db_diff(rms(&out_hi[settle..]), rms(&in_hi[settle..]));
+        assert!(
+            lpf_atten >= 18.0,
+            "LPF at -0.8 attenuation too low: {lpf_atten:.2} dB"
+        );
+
+        let mut hpf = BipolarFilter::new(fs);
+        hpf.set_value(0.8);
+        let mut in_lo = Vec::with_capacity(total);
+        let mut out_lo = Vec::with_capacity(total);
+        for n in 0..total {
+            let t = n as f64 / fs;
+            let x = (0.6 * (2.0 * PI * 80.0 * t).sin()) as f32;
+            in_lo.push(x);
+            let (y, _) = hpf.process_stereo(x, x);
+            out_lo.push(y);
+        }
+        let hpf_atten = -db_diff(rms(&out_lo[settle..]), rms(&in_lo[settle..]));
+        assert!(
+            hpf_atten >= 18.0,
+            "HPF at +0.8 attenuation too low: {hpf_atten:.2} dB"
+        );
     }
 }

@@ -145,14 +145,49 @@ pub struct AudioDeviceInfo {
     pub status_message: Option<String>,
 }
 
+/// Selectable crossfader response curves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrossfaderCurve {
+    ConstantPower,
+    Smooth,
+    Cut,
+}
+
+/// Computes deck `(gain_a, gain_b)` for `x` in `[-1.0, 1.0]` using the selected curve.
+#[inline]
+pub fn crossfader_gains_with_curve(x: f32, curve: CrossfaderCurve) -> (f32, f32) {
+    let clamped = x.clamp(-1.0, 1.0);
+    match curve {
+        CrossfaderCurve::ConstantPower => {
+            let theta = (clamped + 1.0) * FRAC_PI_4;
+            let ga = if clamped >= 1.0 { 0.0 } else { theta.cos() };
+            let gb = if clamped <= -1.0 { 0.0 } else { theta.sin() };
+            (ga, gb)
+        }
+        CrossfaderCurve::Smooth => {
+            let t = (clamped + 1.0) * 0.5;
+            (1.0 - t, t)
+        }
+        CrossfaderCurve::Cut => {
+            let ga = if clamped > 0.85 {
+                ((1.0 - clamped) / 0.15).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let gb = if clamped < -0.85 {
+                ((clamped + 1.0) / 0.15).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (ga, gb)
+        }
+    }
+}
+
 /// Constant-power crossfader curve for `x` in `[-1.0, 1.0]`.
 #[inline]
 pub fn crossfader_gains(x: f32) -> (f32, f32) {
-    let clamped = x.clamp(-1.0, 1.0);
-    let theta = (clamped + 1.0) * FRAC_PI_4;
-    let ga = if clamped >= 1.0 { 0.0 } else { theta.cos() };
-    let gb = if clamped <= -1.0 { 0.0 } else { theta.sin() };
-    (ga, gb)
+    crossfader_gains_with_curve(x, CrossfaderCurve::ConstantPower)
 }
 
 /// Real-time mixer state owned exclusively by the `cpal` audio callback thread.
@@ -461,5 +496,16 @@ mod tests {
                 "constant power violated at x={x}: {power}"
             );
         }
+    }
+
+    #[test]
+    fn test_crossfader_curves() {
+        assert_eq!(crossfader_gains_with_curve(-1.0, CrossfaderCurve::Smooth), (1.0, 0.0));
+        assert_eq!(crossfader_gains_with_curve(0.0, CrossfaderCurve::Smooth), (0.5, 0.5));
+        assert_eq!(crossfader_gains_with_curve(1.0, CrossfaderCurve::Smooth), (0.0, 1.0));
+
+        assert_eq!(crossfader_gains_with_curve(-1.0, CrossfaderCurve::Cut), (1.0, 0.0));
+        assert_eq!(crossfader_gains_with_curve(0.0, CrossfaderCurve::Cut), (1.0, 1.0));
+        assert_eq!(crossfader_gains_with_curve(1.0, CrossfaderCurve::Cut), (0.0, 1.0));
     }
 }
