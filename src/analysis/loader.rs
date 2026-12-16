@@ -11,6 +11,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+use crate::analysis::bpm::detect_bpm;
 use crate::analysis::waveform::{compute_waveform, WaveformPeak, DEFAULT_WAVEFORM_BINS};
 use crate::audio::deck::DeckId;
 
@@ -28,6 +29,7 @@ pub struct TrackData {
     pub title: String,
     pub path: PathBuf,
     pub waveform: Vec<WaveformPeak>,
+    pub bpm: Option<f32>,
 }
 
 /// Result delivered asynchronously by `TrackLoader`.
@@ -235,6 +237,7 @@ pub fn decode_track(path: &Path) -> Result<TrackData, String> {
 
     let duration_secs = total_frames as f64 / sample_rate as f64;
     let waveform = compute_waveform(&pcm, sample_rate, DEFAULT_WAVEFORM_BINS);
+    let bpm = detect_bpm(&pcm, sample_rate);
     let title = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -250,5 +253,6 @@ pub fn decode_track(path: &Path) -> Result<TrackData, String> {
         title,
         path: path.to_path_buf(),
         waveform,
+        bpm,
     })
 }

@@ -335,6 +335,7 @@ mod tests {
             title: "Test Track".to_string(),
             path: PathBuf::from("test.wav"),
             waveform: Vec::new(),
+            bpm: Some(120.0),
         })
     }
 

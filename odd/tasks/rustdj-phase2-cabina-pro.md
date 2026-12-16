@@ -10,7 +10,7 @@
 - S11 (UI Cabina Pro): Top bar Stereo/Split Mono + Cue/Master Mix; live BPM + `< 30 s` end-of-track alert; draggable `JogWheel`; Pitch Range selector; 8 Hot Cue pads (left click trigger/set, right click clear); Auto-Loop bar (`1/2/4/8`, `/2`, `x2`, `EXIT`); Mixer PFL, Bipolar Filter, Crossfader Curve toggle; 8-pad Sampler strip (`STOP`, `VOL`, right-click load jingle).
 
 ## Tasks
-- [ ] T7: Bipolar Filter & Crossfader Curves (`src/audio/dsp.rs`, `src/audio/engine.rs`) | Specs: S7 | Route: inline | Commit: pending
+- [x] T7: Bipolar Filter & Crossfader Curves (`src/audio/dsp.rs`, `src/audio/engine.rs`) | Specs: S7 | Route: inline | Commit: 902d045
 - [ ] T8: Automatic BPM Detection (`src/analysis/bpm.rs`, `src/analysis/mod.rs`, `src/analysis/loader.rs`) | Specs: S8 | Route: inline | Commit: pending
 - [ ] T9: Deck Upgrades — Pitch Ranges, 8 Hot Cues, Auto-Loops, Filter & PFL (`src/audio/deck.rs`) | Specs: S9 | Route: inline | Commit: pending
 - [ ] T10: 8-Pad Sampler & Split Mono Routing (`src/audio/sampler.rs`, `src/audio/engine.rs`) | Specs: S10 | Route: inline | Commit: pending
