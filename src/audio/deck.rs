@@ -1,10 +1,56 @@
 use std::sync::Arc;
 
 use crate::analysis::loader::TrackData;
-use crate::audio::dsp::{OnePoleSmoother, ThreeBandEq};
+use crate::audio::dsp::{BipolarFilter, OnePoleSmoother, ThreeBandEq};
+
+/// Number of Hot Cue slots per deck.
+pub const NUM_HOT_CUES: usize = 8;
 
 /// Frame distance threshold for Pioneer/VDJ CUE point placement vs preview.
 pub const CUE_THRESHOLD_FRAMES: f64 = 2048.0;
+
+/// Selectable pitch fader range options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PitchRange {
+    Pct8,
+    Pct16,
+    Pct50,
+}
+
+impl PitchRange {
+    pub fn max_pct(self) -> f32 {
+        match self {
+            Self::Pct8 => 8.0,
+            Self::Pct16 => 16.0,
+            Self::Pct50 => 50.0,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Pct8 => Self::Pct16,
+            Self::Pct16 => Self::Pct50,
+            Self::Pct50 => Self::Pct8,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pct8 => "±8%",
+            Self::Pct16 => "±16%",
+            Self::Pct50 => "±50%",
+        }
+    }
+}
+
+/// Active BPM-quantized auto-loop state for a deck.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoopState {
+    pub active: bool,
+    pub start_frame: f64,
+    pub end_frame: f64,
+    pub beats: f32,
+}
 
 /// Anti-click ramp time constant (ms) on transport start/stop transitions.
 const TRANSPORT_ENV_MS: f64 = 3.0;
@@ -40,6 +86,13 @@ impl AudioSource {
     }
 
     #[inline]
+    fn bpm(&self) -> Option<f32> {
+        match self {
+            Self::InMemory(track) => track.bpm,
+        }
+    }
+
+    #[inline]
     fn frame_stereo(&self, idx: isize) -> (f32, f32) {
         match self {
             Self::InMemory(track) => {
@@ -66,10 +119,14 @@ pub struct Deck {
     pitch_bend: f64,
     gain: OnePoleSmoother,
     eq: ThreeBandEq,
+    filter: BipolarFilter,
     env: OnePoleSmoother,
     output_sample_rate: f64,
     peak_meter: f32,
     peak_decay: f32,
+    hot_cues: [Option<f64>; NUM_HOT_CUES],
+    loop_state: LoopState,
+    pfl: bool,
 }
 
 impl Deck {
@@ -85,10 +142,14 @@ impl Deck {
             pitch_bend: 0.0,
             gain: OnePoleSmoother::new(1.0, GAIN_SMOOTH_MS, fs),
             eq: ThreeBandEq::new(fs),
+            filter: BipolarFilter::new(fs),
             env: OnePoleSmoother::new(0.0, TRANSPORT_ENV_MS, fs),
             output_sample_rate: fs,
             peak_meter: 0.0,
             peak_decay: (-1.0 / (0.15 * fs)).exp() as f32,
+            hot_cues: [None; NUM_HOT_CUES],
+            loop_state: LoopState::default(),
+            pfl: false,
         }
     }
 
@@ -98,6 +159,7 @@ impl Deck {
         self.gain.set_time_ms(GAIN_SMOOTH_MS, fs);
         self.env.set_time_ms(TRANSPORT_ENV_MS, fs);
         self.eq.set_sample_rate(fs);
+        self.filter.set_sample_rate(fs);
         self.peak_decay = (-1.0 / (0.15 * fs)).exp() as f32;
     }
 
@@ -111,7 +173,10 @@ impl Deck {
         self.cue_previewing = false;
         self.env.snap(0.0);
         self.eq.reset();
+        self.filter.reset();
         self.peak_meter = 0.0;
+        self.hot_cues = [None; NUM_HOT_CUES];
+        self.loop_state = LoopState::default();
         old
     }
 
@@ -179,7 +244,7 @@ impl Deck {
     }
 
     pub fn set_pitch(&mut self, ratio: f64) {
-        self.pitch_ratio = ratio.clamp(0.84, 1.16);
+        self.pitch_ratio = ratio.clamp(0.50, 1.50);
     }
 
     pub fn set_pitch_bend(&mut self, bend: f64) {
@@ -196,6 +261,111 @@ impl Deck {
 
     pub fn set_eq_kills(&mut self, low: bool, mid: bool, high: bool) {
         self.eq.set_kills(low, mid, high);
+    }
+
+    pub fn set_filter(&mut self, value: f32) {
+        self.filter.set_value(value);
+    }
+
+    pub fn set_pfl(&mut self, enabled: bool) {
+        self.pfl = enabled;
+    }
+
+    #[inline]
+    pub fn is_pfl(&self) -> bool {
+        self.pfl
+    }
+
+    pub fn trigger_hot_cue(&mut self, slot: usize) {
+        if slot >= NUM_HOT_CUES || self.source.is_none() {
+            return;
+        }
+        if let Some(frame) = self.hot_cues[slot] {
+            self.position = frame;
+            self.playing = true;
+            self.cue_previewing = false;
+            self.sync_env_target();
+        } else {
+            self.hot_cues[slot] = Some(self.position);
+        }
+    }
+
+    pub fn clear_hot_cue(&mut self, slot: usize) {
+        if slot < NUM_HOT_CUES {
+            self.hot_cues[slot] = None;
+        }
+    }
+
+    #[inline]
+    pub fn hot_cue(&self, slot: usize) -> Option<f64> {
+        self.hot_cues.get(slot).copied().flatten()
+    }
+
+    pub fn set_auto_loop(&mut self, beats: f32) {
+        let Some(src) = &self.source else {
+            return;
+        };
+        if self.loop_state.active && (self.loop_state.beats - beats).abs() < 1e-3 {
+            self.loop_state.active = false;
+            return;
+        }
+        let bpm = src.bpm().unwrap_or(120.0).max(40.0) as f64;
+        let frames = (60.0 / bpm) * (beats as f64) * (src.sample_rate() as f64);
+        let max_frame = src.total_frames().saturating_sub(1) as f64;
+        let start = self.position.clamp(0.0, max_frame);
+        let end = (start + frames).min(max_frame);
+        if end - start >= 64.0 {
+            self.loop_state = LoopState {
+                active: true,
+                start_frame: start,
+                end_frame: end,
+                beats,
+            };
+        }
+    }
+
+    pub fn halve_loop(&mut self) {
+        if !self.loop_state.active {
+            return;
+        }
+        let new_beats = (self.loop_state.beats * 0.5).max(0.25);
+        let len = (self.loop_state.end_frame - self.loop_state.start_frame) * 0.5;
+        if len >= 64.0 {
+            self.loop_state.beats = new_beats;
+            self.loop_state.end_frame = self.loop_state.start_frame + len;
+            if self.position >= self.loop_state.end_frame {
+                self.position = self.loop_state.start_frame;
+            }
+        }
+    }
+
+    pub fn double_loop(&mut self) {
+        let Some(src) = &self.source else {
+            return;
+        };
+        if !self.loop_state.active {
+            return;
+        }
+        let new_beats = (self.loop_state.beats * 2.0).min(32.0);
+        if (new_beats - self.loop_state.beats).abs() < 1e-3 {
+            return;
+        }
+        let len = (self.loop_state.end_frame - self.loop_state.start_frame) * 2.0;
+        let max_frame = src.total_frames().saturating_sub(1) as f64;
+        let new_end = (self.loop_state.start_frame + len).min(max_frame);
+        if new_end - self.loop_state.start_frame >= 64.0 {
+            self.loop_state.beats = new_beats;
+            self.loop_state.end_frame = new_end;
+        }
+    }
+
+    pub fn exit_loop(&mut self) {
+        self.loop_state.active = false;
+    }
+
+    #[inline]
+    pub fn loop_state(&self) -> LoopState {
+        self.loop_state
     }
 
     #[inline]
@@ -270,7 +440,11 @@ impl Deck {
                     let step = self.step_per_output_frame();
                     let next_pos = self.position + step;
                     let max_pos = (total.saturating_sub(1)) as f64;
-                    if next_pos >= max_pos {
+                    if self.loop_state.active && next_pos >= self.loop_state.end_frame {
+                        let loop_len = (self.loop_state.end_frame - self.loop_state.start_frame).max(1.0);
+                        let overshoot = (next_pos - self.loop_state.end_frame) % loop_len;
+                        self.position = self.loop_state.start_frame + overshoot;
+                    } else if next_pos >= max_pos {
                         self.position = max_pos;
                         self.playing = false;
                         self.cue_previewing = false;
@@ -291,8 +465,9 @@ impl Deck {
         };
 
         let (eq_l, eq_r) = self.eq.process_stereo(raw_l, raw_r);
-        let out_l = eq_l * gain;
-        let out_r = eq_r * gain;
+        let (flt_l, flt_r) = self.filter.process_stereo(eq_l, eq_r);
+        let out_l = flt_l * gain;
+        let out_r = flt_r * gain;
 
         let level = out_l.abs().max(out_r.abs());
         if level > self.peak_meter {
@@ -412,5 +587,59 @@ mod tests {
         deck.seek(12_345.0);
         deck.set_cue_here();
         assert!((deck.cue_point() - 12_345.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_hot_cues_set_jump_and_clear() {
+        let mut deck = Deck::new(48_000.0);
+        deck.load_track(dummy_track(48_000, 48_000));
+
+        deck.seek(8000.0);
+        deck.trigger_hot_cue(0);
+        assert_eq!(deck.hot_cue(0), Some(8000.0));
+        assert!(!deck.is_playing());
+
+        deck.seek(20_000.0);
+        deck.trigger_hot_cue(0);
+        assert!(deck.is_playing());
+        assert!((deck.position() - 8000.0).abs() < 1e-6);
+
+        deck.clear_hot_cue(0);
+        assert_eq!(deck.hot_cue(0), None);
+    }
+
+    #[test]
+    fn test_auto_loop_wraps_and_halve_double() {
+        let mut deck = Deck::new(48_000.0);
+        deck.load_track(dummy_track(48_000, 240_000));
+
+        // 120 BPM -> 1 beat = 0.5 s = 24,000 frames.
+        deck.seek(10_000.0);
+        deck.set_auto_loop(1.0);
+        let st = deck.loop_state();
+        assert!(st.active);
+        assert!((st.start_frame - 10_000.0).abs() < 1e-6);
+        assert!((st.end_frame - 34_000.0).abs() < 1e-6);
+
+        deck.toggle_play();
+        for _ in 0..24_005 {
+            deck.next_frame();
+        }
+        assert!(
+            deck.position() >= 10_000.0 && deck.position() < 10_010.0,
+            "expected loop wrap near 10_000, got {}",
+            deck.position()
+        );
+
+        deck.halve_loop();
+        assert!((deck.loop_state().beats - 0.5).abs() < 1e-6);
+        assert!((deck.loop_state().end_frame - 22_000.0).abs() < 1e-6);
+
+        deck.double_loop();
+        assert!((deck.loop_state().beats - 1.0).abs() < 1e-6);
+        assert!((deck.loop_state().end_frame - 34_000.0).abs() < 1e-6);
+
+        deck.exit_loop();
+        assert!(!deck.loop_state().active);
     }
 }
