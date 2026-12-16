@@ -103,10 +103,7 @@ impl Deck {
 
     /// Replaces the current track and returns the old `Arc<TrackData>` for off-RT disposal.
     pub fn load_track(&mut self, track: Arc<TrackData>) -> Option<Arc<TrackData>> {
-        let old = match self.source.take() {
-            Some(AudioSource::InMemory(prev)) => Some(prev),
-            None => None,
-        };
+        let old = self.source.take().map(|AudioSource::InMemory(prev)| prev);
         self.source = Some(AudioSource::InMemory(track));
         self.position = 0.0;
         self.cue_point = 0.0;
@@ -216,11 +213,13 @@ impl Deck {
         self.playing || self.cue_previewing
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn is_playing(&self) -> bool {
         self.playing
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn is_cue_previewing(&self) -> bool {
         self.cue_previewing

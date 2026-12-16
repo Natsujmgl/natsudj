@@ -153,9 +153,7 @@ pub fn overview_waveform(
     painter.rect_filled(rect, 3.0, Color32::from_rgb(13, 15, 20));
     painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 58)));
 
-    let Some(track) = track else {
-        return None;
-    };
+    let track = track?;
     if track.waveform.is_empty() || track.total_frames == 0 {
         return None;
     }
