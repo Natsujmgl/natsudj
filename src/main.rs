@@ -3,4 +3,28 @@ mod audio;
 mod library;
 mod ui;
 
-fn main() {}
+use eframe::egui;
+
+use crate::ui::app::DjApp;
+
+fn main() {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([1024.0, 640.0])
+            .with_title("RustDJ"),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+
+    if let Err(err) = eframe::run_native(
+        "RustDJ",
+        options,
+        Box::new(|cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            Ok(Box::new(DjApp::new()))
+        }),
+    ) {
+        eprintln!("Failed to launch RustDJ: {err}");
+    }
+}

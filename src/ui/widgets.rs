@@ -53,13 +53,13 @@ pub fn parallel_waveform(
     let painter = ui.painter_at(rect);
 
     painter.rect_filled(rect, 4.0, Color32::from_rgb(13, 15, 20));
-    painter.rect_stroke(rect, 4.0, Stroke::new(1.0, Color32::from_rgb(42, 46, 58)));
+    painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 58)));
 
     let center_y = rect.center().y;
     let center_x = rect.center().x;
     painter.line_segment(
         [Pos2::new(rect.left(), center_y), Pos2::new(rect.right(), center_y)],
-        Stroke::new(1.0, Color32::from_rgb(35, 38, 48)),
+        Stroke::new(1.0_f32, Color32::from_rgb(35, 38, 48)),
     );
 
     let Some(track) = track else {
@@ -113,14 +113,14 @@ pub fn parallel_waveform(
             + (((cue_secs - start_secs) / PARALLEL_WINDOW_SECS) as f32) * rect.width();
         painter.line_segment(
             [Pos2::new(cue_x, rect.top() + 2.0), Pos2::new(cue_x, rect.bottom() - 2.0)],
-            Stroke::new(2.0, CUE_COLOR),
+            Stroke::new(2.0_f32, CUE_COLOR),
         );
     }
 
     // Fixed center white playhead.
     painter.line_segment(
         [Pos2::new(center_x, rect.top()), Pos2::new(center_x, rect.bottom())],
-        Stroke::new(2.0, Color32::WHITE),
+        Stroke::new(2.0_f32, Color32::WHITE),
     );
 
     if response.dragged() {
@@ -151,7 +151,7 @@ pub fn overview_waveform(
     let painter = ui.painter_at(rect);
 
     painter.rect_filled(rect, 3.0, Color32::from_rgb(13, 15, 20));
-    painter.rect_stroke(rect, 3.0, Stroke::new(1.0, Color32::from_rgb(42, 46, 58)));
+    painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 58)));
 
     let Some(track) = track else {
         return None;
@@ -190,14 +190,14 @@ pub fn overview_waveform(
     let cue_x = rect.left() + cue_ratio * rect.width();
     painter.line_segment(
         [Pos2::new(cue_x, rect.top() + 1.0), Pos2::new(cue_x, rect.bottom() - 1.0)],
-        Stroke::new(2.0, CUE_COLOR),
+        Stroke::new(2.0_f32, CUE_COLOR),
     );
 
     // White playhead.
     let play_x = rect.left() + play_ratio * rect.width();
     painter.line_segment(
         [Pos2::new(play_x, rect.top()), Pos2::new(play_x, rect.bottom())],
-        Stroke::new(2.0, Color32::WHITE),
+        Stroke::new(2.0_f32, Color32::WHITE),
     );
 
     if response.clicked() || response.dragged() {
