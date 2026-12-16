@@ -32,39 +32,46 @@ pub struct TrackData {
     pub bpm: Option<f32>,
 }
 
+/// Destination for asynchronous audio decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadTarget {
+    Deck(DeckId),
+    SamplerPad(usize),
+}
+
 /// Result delivered asynchronously by `TrackLoader`.
 pub enum LoadStatus {
     Loaded {
-        deck: DeckId,
+        target: LoadTarget,
         track: Arc<TrackData>,
     },
     Error {
-        deck: DeckId,
+        target: LoadTarget,
         message: String,
     },
 }
 
 /// Background worker that decodes one track at a time off the UI and audio threads.
 pub struct TrackLoader {
-    req_tx: Sender<(DeckId, PathBuf)>,
+    req_tx: Sender<(LoadTarget, PathBuf)>,
     res_rx: Receiver<LoadStatus>,
 }
 
 impl TrackLoader {
     pub fn new() -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<(DeckId, PathBuf)>();
+        let (req_tx, req_rx) = mpsc::channel::<(LoadTarget, PathBuf)>();
         let (res_tx, res_rx) = mpsc::channel::<LoadStatus>();
 
         let _ = std::thread::Builder::new()
             .name("track-loader".to_string())
             .spawn(move || {
-                while let Ok((deck, path)) = req_rx.recv() {
+                while let Ok((target, path)) = req_rx.recv() {
                     let status = match decode_track(&path) {
                         Ok(track) => LoadStatus::Loaded {
-                            deck,
+                            target,
                             track: Arc::new(track),
                         },
-                        Err(message) => LoadStatus::Error { deck, message },
+                        Err(message) => LoadStatus::Error { target, message },
                     };
                     if res_tx.send(status).is_err() {
                         break;
@@ -75,9 +82,9 @@ impl TrackLoader {
         Self { req_tx, res_rx }
     }
 
-    pub fn request_load(&self, deck: DeckId, path: PathBuf) -> Result<(), String> {
+    pub fn request_load(&self, target: LoadTarget, path: PathBuf) -> Result<(), String> {
         self.req_tx
-            .send((deck, path))
+            .send((target, path))
             .map_err(|_| "Track loader thread is unavailable".to_string())
     }
 

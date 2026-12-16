@@ -308,6 +308,7 @@ pub fn crossfader_gains_with_curve(x: f32, curve: CrossfaderCurve) -> (f32, f32)
 }
 
 /// Constant-power crossfader curve for `x` in `[-1.0, 1.0]`.
+#[cfg(test)]
 #[inline]
 pub fn crossfader_gains(x: f32) -> (f32, f32) {
     crossfader_gains_with_curve(x, CrossfaderCurve::ConstantPower)
@@ -729,7 +730,7 @@ mod tests {
 
         let mut l_energy = 0.0f32;
         let mut r_energy = 0.0f32;
-        for ch in buf.chunks_exact(2).skip(3072) {
+        for ch in buf.as_chunks::<2>().0.iter().skip(3072) {
             l_energy += ch[0] * ch[0];
             r_energy += ch[1] * ch[1];
         }

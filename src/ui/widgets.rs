@@ -1,13 +1,27 @@
+use std::f32::consts::TAU;
+
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
 use crate::analysis::loader::TrackData;
 use crate::analysis::waveform::WaveformPeak;
+use crate::audio::deck::NUM_HOT_CUES;
 
 pub const DECK_A_COLOR: Color32 = Color32::from_rgb(56, 168, 255);
 pub const DECK_B_COLOR: Color32 = Color32::from_rgb(245, 75, 85);
 pub const CUE_COLOR: Color32 = Color32::from_rgb(255, 208, 48);
 pub const BG_DARK: Color32 = Color32::from_rgb(18, 20, 26);
 pub const PANEL_BG: Color32 = Color32::from_rgb(26, 29, 37);
+
+pub const HOT_CUE_COLORS: [Color32; NUM_HOT_CUES] = [
+    Color32::from_rgb(255, 88, 88),
+    Color32::from_rgb(255, 165, 55),
+    Color32::from_rgb(245, 220, 65),
+    Color32::from_rgb(80, 215, 115),
+    Color32::from_rgb(55, 205, 235),
+    Color32::from_rgb(85, 130, 255),
+    Color32::from_rgb(175, 100, 255),
+    Color32::from_rgb(245, 95, 195),
+];
 
 const PARALLEL_WINDOW_SECS: f64 = 14.0;
 
@@ -40,11 +54,14 @@ fn modulate_wave_color(base: Color32, bin: WaveformPeak) -> Color32 {
 
 /// Renders a ~14 s sliding parallel waveform centered on a fixed white playhead.
 /// Returns `Some(target_frame)` when dragged horizontally to scrub.
+#[allow(clippy::too_many_arguments)]
 pub fn parallel_waveform(
     ui: &mut egui::Ui,
     track: Option<&TrackData>,
     pos_frame: f64,
     cue_frame: f64,
+    hot_cues: &[Option<f64>; NUM_HOT_CUES],
+    loop_range: Option<(f64, f64)>,
     base_color: Color32,
     height: f32,
 ) -> Option<f64> {
@@ -62,17 +79,7 @@ pub fn parallel_waveform(
         Stroke::new(1.0_f32, Color32::from_rgb(35, 38, 48)),
     );
 
-    let Some(track) = track else {
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "No track loaded",
-            egui::FontId::proportional(12.0),
-            Color32::from_rgb(95, 102, 118),
-        );
-        return None;
-    };
-
+    let track = track?;
     if track.waveform.is_empty() || track.total_frames == 0 || track.duration_secs <= 0.0 {
         return None;
     }
@@ -82,6 +89,25 @@ pub fn parallel_waveform(
     let half_window = PARALLEL_WINDOW_SECS * 0.5;
     let start_secs = current_secs - half_window;
     let end_secs = current_secs + half_window;
+
+    // Active loop region highlight.
+    if let Some((ls, le)) = loop_range {
+        let ls_secs = ls / sr;
+        let le_secs = le / sr;
+        if le_secs >= start_secs && ls_secs <= end_secs {
+            let x0 = rect.left()
+                + (((ls_secs.max(start_secs) - start_secs) / PARALLEL_WINDOW_SECS) as f32)
+                    * rect.width();
+            let x1 = rect.left()
+                + (((le_secs.min(end_secs) - start_secs) / PARALLEL_WINDOW_SECS) as f32)
+                    * rect.width();
+            let loop_rect = Rect::from_min_max(
+                Pos2::new(x0, rect.top() + 1.0),
+                Pos2::new(x1, rect.bottom() - 1.0),
+            );
+            painter.rect_filled(loop_rect, 0.0, Color32::from_rgba_unmultiplied(60, 210, 110, 40));
+        }
+    }
 
     let half_h = (rect.height() * 0.44).max(2.0);
     let num_cols = (rect.width() / 3.0).floor().max(1.0) as usize;
@@ -104,6 +130,21 @@ pub fn parallel_waveform(
             [Pos2::new(x, center_y - amp), Pos2::new(x, center_y + amp)],
             Stroke::new((col_w - 0.7).max(1.2), color),
         );
+    }
+
+    // Colored Hot Cue markers.
+    for (idx, hc) in hot_cues.iter().enumerate() {
+        if let Some(frame) = hc {
+            let hc_secs = frame / sr;
+            if hc_secs >= start_secs && hc_secs <= end_secs {
+                let x = rect.left()
+                    + (((hc_secs - start_secs) / PARALLEL_WINDOW_SECS) as f32) * rect.width();
+                painter.line_segment(
+                    [Pos2::new(x, rect.top() + 2.0), Pos2::new(x, rect.bottom() - 2.0)],
+                    Stroke::new(1.8_f32, HOT_CUE_COLORS[idx]),
+                );
+            }
+        }
     }
 
     // Yellow CUE marker if inside visible window.
@@ -138,11 +179,14 @@ pub fn parallel_waveform(
 
 /// Renders a clickable/draggable full-track overview waveform bar.
 /// Returns `Some(target_frame)` on click or drag.
+#[allow(clippy::too_many_arguments)]
 pub fn overview_waveform(
     ui: &mut egui::Ui,
     track: Option<&TrackData>,
     pos_frame: f64,
     cue_frame: f64,
+    hot_cues: &[Option<f64>; NUM_HOT_CUES],
+    loop_range: Option<(f64, f64)>,
     base_color: Color32,
     height: f32,
 ) -> Option<f64> {
@@ -161,6 +205,16 @@ pub fn overview_waveform(
     let max_frame = track.total_frames.saturating_sub(1).max(1) as f64;
     let play_ratio = (pos_frame / max_frame).clamp(0.0, 1.0) as f32;
     let cue_ratio = (cue_frame / max_frame).clamp(0.0, 1.0) as f32;
+
+    if let Some((ls, le)) = loop_range {
+        let x0 = rect.left() + ((ls / max_frame).clamp(0.0, 1.0) as f32) * rect.width();
+        let x1 = rect.left() + ((le / max_frame).clamp(0.0, 1.0) as f32) * rect.width();
+        let loop_rect = Rect::from_min_max(
+            Pos2::new(x0, rect.top() + 1.0),
+            Pos2::new(x1, rect.bottom() - 1.0),
+        );
+        painter.rect_filled(loop_rect, 0.0, Color32::from_rgba_unmultiplied(60, 210, 110, 50));
+    }
 
     let bars = (rect.width() / 2.0).floor().max(1.0) as usize;
     let bar_w = rect.width() / bars as f32;
@@ -184,6 +238,16 @@ pub fn overview_waveform(
         );
     }
 
+    for (idx, hc) in hot_cues.iter().enumerate() {
+        if let Some(frame) = hc {
+            let hc_x = rect.left() + ((frame / max_frame).clamp(0.0, 1.0) as f32) * rect.width();
+            painter.line_segment(
+                [Pos2::new(hc_x, rect.top() + 1.0), Pos2::new(hc_x, rect.bottom() - 1.0)],
+                Stroke::new(1.5_f32, HOT_CUE_COLORS[idx]),
+            );
+        }
+    }
+
     // Yellow CUE marker.
     let cue_x = rect.left() + cue_ratio * rect.width();
     painter.line_segment(
@@ -205,6 +269,58 @@ pub fn overview_waveform(
         }
     }
 
+    None
+}
+
+/// Interactive vinyl platter jog wheel; horizontal drag returns `Some(delta_secs)` to scrub.
+pub fn jog_wheel(
+    ui: &mut egui::Ui,
+    pos_secs: f64,
+    is_playing: bool,
+    base_color: Color32,
+    diameter: f32,
+) -> Option<f64> {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::drag());
+    let painter = ui.painter_at(rect);
+    let center = rect.center();
+    let radius = (diameter * 0.48).max(8.0);
+
+    // Platter body & outer glowing ring when active.
+    painter.circle_filled(center, radius, Color32::from_rgb(20, 22, 29));
+    let ring_color = if is_playing {
+        base_color
+    } else {
+        base_color.gamma_multiply(0.45)
+    };
+    painter.circle_stroke(center, radius, Stroke::new(2.2_f32, ring_color));
+    painter.circle_stroke(
+        center,
+        radius * 0.72,
+        Stroke::new(1.0_f32, Color32::from_rgb(44, 48, 60)),
+    );
+
+    // Rotating radial needle indicator (33.33 RPM).
+    let angle = ((pos_secs * (33.33 / 60.0)) as f32 * TAU) - TAU * 0.25;
+    let tip = Pos2::new(
+        center.x + angle.cos() * (radius * 0.88),
+        center.y + angle.sin() * (radius * 0.88),
+    );
+    let inner = Pos2::new(
+        center.x + angle.cos() * (radius * 0.28),
+        center.y + angle.sin() * (radius * 0.28),
+    );
+    painter.line_segment([inner, tip], Stroke::new(2.5_f32, Color32::WHITE));
+
+    // Center spindle hub.
+    painter.circle_filled(center, radius * 0.24, Color32::from_rgb(36, 40, 50));
+    painter.circle_filled(center, radius * 0.08, ring_color);
+
+    if response.dragged() {
+        let dx = response.drag_delta().x;
+        if dx.abs() > 0.0 {
+            return Some(dx as f64 * 0.012);
+        }
+    }
     None
 }
 

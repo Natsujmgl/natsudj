@@ -13,8 +13,8 @@
 - [x] T7: Bipolar Filter & Crossfader Curves (`src/audio/dsp.rs`, `src/audio/engine.rs`) | Specs: S7 | Route: inline | Commit: 902d045
 - [x] T8: Automatic BPM Detection (`src/analysis/bpm.rs`, `src/analysis/mod.rs`, `src/analysis/loader.rs`) | Specs: S8 | Route: inline | Commit: 6e2d18a
 - [ ] T9: Deck Upgrades — Pitch Ranges, 8 Hot Cues, Auto-Loops, Filter & PFL (`src/audio/deck.rs`) | Specs: S9 | Route: inline | Commit: pending
-- [ ] T10: 8-Pad Sampler & Split Mono Routing (`src/audio/sampler.rs`, `src/audio/engine.rs`) | Specs: S10 | Route: inline | Commit: pending
-- [ ] T11: UI Upgrade & Hardening (`src/ui/widgets.rs`, `src/ui/app.rs`, `src/analysis/loader.rs`) | Specs: S11 | Route: inline | Commit: pending
+- [x] T10: 8-Pad Sampler & Split Mono Routing (`src/audio/sampler.rs`, `src/audio/engine.rs`) | Specs: S10 | Route: inline | Commit: ac39a7c
+- [x] T11: UI Upgrade & Hardening (`src/ui/widgets.rs`, `src/ui/app.rs`, `src/analysis/loader.rs`) | Specs: S11 | Route: inline | Commit: pending
 
 ## Log
 - L1: User requested adding VirtualDJ-like features all at once: sound effects/jingles beyond 2 decks, filters/crossfader curves/pitch ranges/jog wheels, BPM/hot cues/auto-loops, keeping everything usable on 4 GB RAM and ready for stronger PCs later.
