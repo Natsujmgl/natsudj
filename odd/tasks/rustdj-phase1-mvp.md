@@ -11,7 +11,7 @@
 - S6 (Hardening): `cargo clippy --all-targets -- -D warnings`, `cargo test` 100% pass, `cargo build --release` zero warnings.
 
 ## Tasks
-- [ ] T1: Cargo project & pure DSP (`Cargo.toml`, `src/audio/mod.rs`, `src/audio/dsp.rs`) | Specs: S1, S2 | Route: inline | Commit: pending
+- [x] T1: Cargo project & pure DSP (`Cargo.toml`, `src/audio/mod.rs`, `src/audio/dsp.rs`) | Specs: S1, S2 | Route: inline | Commit: ff9ca27
 - [ ] T2: Analysis & Deck logic (`src/analysis/*`, `src/audio/deck.rs`) | Specs: S1, S3 | Route: inline | Commit: pending
 - [ ] T3: Lock-free audio engine (`src/audio/engine.rs`) | Specs: S1, S4 | Route: inline | Commit: pending
 - [ ] T4: Library browser & custom UI widgets (`src/library/mod.rs`, `src/ui/widgets.rs`) | Specs: S1, S5 | Route: inline | Commit: pending
