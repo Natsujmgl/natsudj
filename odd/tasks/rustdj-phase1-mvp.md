@@ -13,7 +13,7 @@
 ## Tasks
 - [x] T1: Cargo project & pure DSP (`Cargo.toml`, `src/audio/mod.rs`, `src/audio/dsp.rs`) | Specs: S1, S2 | Route: inline | Commit: ff9ca27
 - [x] T2: Analysis & Deck logic (`src/analysis/*`, `src/audio/deck.rs`) | Specs: S1, S3 | Route: inline | Commit: e397cb6
-- [ ] T3: Lock-free audio engine (`src/audio/engine.rs`) | Specs: S1, S4 | Route: inline | Commit: pending
+- [x] T3: Lock-free audio engine (`src/audio/engine.rs`) | Specs: S1, S4 | Route: inline | Commit: c858ecc
 - [ ] T4: Library browser & custom UI widgets (`src/library/mod.rs`, `src/ui/widgets.rs`) | Specs: S1, S5 | Route: inline | Commit: pending
 - [ ] T5: VDJ 8 main application (`src/ui/mod.rs`, `src/ui/app.rs`, `src/main.rs`) | Specs: S1, S5 | Route: inline | Commit: pending
 - [ ] T6: Hardening, architectural checks & release build | Specs: S1, S6 | Route: inline | Commit: pending
