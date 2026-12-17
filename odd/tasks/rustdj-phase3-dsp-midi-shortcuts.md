@@ -11,8 +11,8 @@
 ## Tasks
 - [x] T12: Mid/Side Vocal/Instrumental Isolator (`src/audio/dsp.rs`, `src/audio/deck.rs`, `src/audio/engine.rs`) | Specs: S12 | Route: inline | Commit: d3fac6b
 - [x] T13: Portable Config Persistence (`src/config/mod.rs`) | Specs: S13 | Route: inline | Commit: 9bdd7bd
-- [ ] T14: External OSC/UDP Control Engine (`src/external/mod.rs`) | Specs: S14 | Route: inline | Commit: pending
-- [ ] T15: UI Integration & Final Hardening (`src/ui/app.rs`, `src/main.rs`) | Specs: S15 | Route: inline | Commit: pending
+- [x] T14: External OSC/UDP Control Engine (`src/external/mod.rs`) | Specs: S14 | Route: inline | Commit: 47ab67d
+- [x] T15: UI Integration & Final Hardening (`src/ui/app.rs`, `src/main.rs`) | Specs: S15 | Route: inline | Commit: pending
 
 ## Log
 - L1: "vamos por el DSP mientras, y veamos si tenemos mas funciones que podemos habilitar, agregar jingles, poder subir vos mismo tus sonidos, conexion a una herramienta externa capaz. un teclado volador de las teclas rapidas de uso, no se f1 para pausar o play la pista a, f7 para despausar etc, igual a virtualdj"

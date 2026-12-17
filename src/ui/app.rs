@@ -8,11 +8,15 @@ use crate::analysis::loader::{LoadStatus, LoadTarget, TrackData, TrackLoader};
 use crate::audio::deck::{DeckId, PitchRange, NUM_HOT_CUES};
 use crate::audio::engine::{AudioCommand, AudioEngine, CrossfaderCurve, OutputRoutingMode};
 use crate::audio::sampler::{builtin_starter_pads, NUM_SAMPLER_PADS};
+use crate::config::AppConfig;
+use crate::external::{ExternalCommand, ExternalControlServer};
 use crate::library::LibraryBrowser;
 use crate::ui::widgets::{
     eq_band_row, format_time, jog_wheel, overview_waveform, parallel_waveform, vu_meter, BG_DARK,
     CUE_COLOR, DECK_A_COLOR, DECK_B_COLOR, HOT_CUE_COLORS, PANEL_BG,
 };
+
+const PAD_KEY_HINTS: [&str; NUM_SAMPLER_PADS] = ["Z", "X", "C", "V", "B", "N", "M", ","];
 
 struct DeckUiState {
     track: Option<Arc<TrackData>>,
@@ -27,6 +31,8 @@ struct DeckUiState {
     kill_low: bool,
     kill_mid: bool,
     kill_high: bool,
+    vocal: f32,
+    inst: f32,
     filter: f32,
     pfl: bool,
     cue_key_held: bool,
@@ -50,6 +56,8 @@ impl Default for DeckUiState {
             kill_low: false,
             kill_mid: false,
             kill_high: false,
+            vocal: 1.0,
+            inst: 1.0,
             filter: 0.0,
             pfl: false,
             cue_key_held: false,
@@ -72,13 +80,23 @@ pub struct DjApp {
     routing_mode: OutputRoutingMode,
     cue_mix: f32,
     sampler_labels: [String; NUM_SAMPLER_PADS],
+    sampler_paths: [Option<PathBuf>; NUM_SAMPLER_PADS],
+    selected_pad_slot: usize,
     sampler_volume: f32,
     library: LibraryBrowser,
+    external: ExternalControlServer,
+    external_port_edit: u16,
+    show_shortcuts_window: bool,
+    show_external_window: bool,
+    last_config_error: Option<String>,
 }
 
 impl DjApp {
     pub fn new() -> Self {
+        let cfg = AppConfig::load();
         let mut engine = AudioEngine::new();
+        let loader = TrackLoader::new();
+
         let mut sampler_labels: [String; NUM_SAMPLER_PADS] =
             std::array::from_fn(|i| format!("Pad {}", i + 1));
 
@@ -89,9 +107,24 @@ impl DjApp {
             }
         }
 
+        for (slot, maybe_path) in cfg.sampler_paths.iter().enumerate() {
+            if let Some(path) = maybe_path {
+                if path.is_file() {
+                    let _ = loader.request_load(LoadTarget::SamplerPad(slot), path.clone());
+                }
+            }
+        }
+
+        let mut library = LibraryBrowser::new();
+        if let Some(dir) = &cfg.last_dir {
+            if dir.is_dir() {
+                library.set_dir(dir.clone());
+            }
+        }
+
         Self {
             engine,
-            loader: TrackLoader::new(),
+            loader,
             deck_a: DeckUiState::default(),
             deck_b: DeckUiState::default(),
             crossfader: 0.0,
@@ -100,8 +133,15 @@ impl DjApp {
             routing_mode: OutputRoutingMode::StereoMaster,
             cue_mix: 0.0,
             sampler_labels,
+            sampler_paths: cfg.sampler_paths,
+            selected_pad_slot: 0,
             sampler_volume: 0.85,
-            library: LibraryBrowser::new(),
+            library,
+            external: ExternalControlServer::new(cfg.external_port),
+            external_port_edit: cfg.external_port,
+            show_shortcuts_window: false,
+            show_external_window: false,
+            last_config_error: None,
         }
     }
 
@@ -112,11 +152,32 @@ impl DjApp {
         }
     }
 
+    fn save_config(&mut self) {
+        let cfg = AppConfig {
+            last_dir: Some(self.library.current_dir.clone()),
+            sampler_paths: self.sampler_paths.clone(),
+            external_port: self.external.port(),
+        };
+        if let Err(err) = cfg.save() {
+            self.last_config_error = Some(err);
+        } else {
+            self.last_config_error = None;
+        }
+    }
+
     fn request_load_target(&mut self, target: LoadTarget, path: PathBuf) {
-        if let LoadTarget::Deck(deck) = target {
-            let state = self.deck_state_mut(deck);
-            state.loading = true;
-            state.error = None;
+        match target {
+            LoadTarget::Deck(deck) => {
+                let state = self.deck_state_mut(deck);
+                state.loading = true;
+                state.error = None;
+            }
+            LoadTarget::SamplerPad(slot) => {
+                if slot < NUM_SAMPLER_PADS {
+                    self.sampler_paths[slot] = Some(path.clone());
+                    self.save_config();
+                }
+            }
         }
         if let Err(err) = self.loader.request_load(target, path) {
             if let LoadTarget::Deck(deck) = target {
@@ -156,6 +217,100 @@ impl DjApp {
         }
     }
 
+    fn poll_external_commands(&mut self) {
+        let cmds = self.external.poll_commands();
+        for cmd in cmds {
+            match cmd {
+                ExternalCommand::PlayA => {
+                    let _ = self.engine.send(AudioCommand::TogglePlay(DeckId::A));
+                }
+                ExternalCommand::CueA => {
+                    let _ = self.engine.send(AudioCommand::CuePress(DeckId::A));
+                    let _ = self.engine.send(AudioCommand::CueRelease(DeckId::A));
+                }
+                ExternalCommand::PlayB => {
+                    let _ = self.engine.send(AudioCommand::TogglePlay(DeckId::B));
+                }
+                ExternalCommand::CueB => {
+                    let _ = self.engine.send(AudioCommand::CuePress(DeckId::B));
+                    let _ = self.engine.send(AudioCommand::CueRelease(DeckId::B));
+                }
+                ExternalCommand::Crossfader(x) => {
+                    self.crossfader = x.clamp(-1.0, 1.0);
+                    let _ = self
+                        .engine
+                        .send(AudioCommand::SetCrossfader(self.crossfader));
+                }
+                ExternalCommand::GainA(g) => {
+                    self.deck_a.gain = g.clamp(0.0, 2.0);
+                    let _ = self.engine.send(AudioCommand::SetGain {
+                        deck: DeckId::A,
+                        gain: self.deck_a.gain,
+                    });
+                }
+                ExternalCommand::GainB(g) => {
+                    self.deck_b.gain = g.clamp(0.0, 2.0);
+                    let _ = self.engine.send(AudioCommand::SetGain {
+                        deck: DeckId::B,
+                        gain: self.deck_b.gain,
+                    });
+                }
+                ExternalCommand::FilterA(v) => {
+                    self.deck_a.filter = v.clamp(-1.0, 1.0);
+                    let _ = self.engine.send(AudioCommand::SetFilter {
+                        deck: DeckId::A,
+                        value: self.deck_a.filter,
+                    });
+                }
+                ExternalCommand::FilterB(v) => {
+                    self.deck_b.filter = v.clamp(-1.0, 1.0);
+                    let _ = self.engine.send(AudioCommand::SetFilter {
+                        deck: DeckId::B,
+                        value: self.deck_b.filter,
+                    });
+                }
+                ExternalCommand::VocalA(v) => {
+                    self.deck_a.vocal = v.clamp(0.0, 1.5);
+                    let _ = self.engine.send(AudioCommand::SetVocalInst {
+                        deck: DeckId::A,
+                        vocal: self.deck_a.vocal,
+                        inst: self.deck_a.inst,
+                    });
+                }
+                ExternalCommand::InstA(v) => {
+                    self.deck_a.inst = v.clamp(0.0, 1.5);
+                    let _ = self.engine.send(AudioCommand::SetVocalInst {
+                        deck: DeckId::A,
+                        vocal: self.deck_a.vocal,
+                        inst: self.deck_a.inst,
+                    });
+                }
+                ExternalCommand::VocalB(v) => {
+                    self.deck_b.vocal = v.clamp(0.0, 1.5);
+                    let _ = self.engine.send(AudioCommand::SetVocalInst {
+                        deck: DeckId::B,
+                        vocal: self.deck_b.vocal,
+                        inst: self.deck_b.inst,
+                    });
+                }
+                ExternalCommand::InstB(v) => {
+                    self.deck_b.inst = v.clamp(0.0, 1.5);
+                    let _ = self.engine.send(AudioCommand::SetVocalInst {
+                        deck: DeckId::B,
+                        vocal: self.deck_b.vocal,
+                        inst: self.deck_b.inst,
+                    });
+                }
+                ExternalCommand::SamplerPad(slot) => {
+                    let _ = self.engine.send(AudioCommand::SamplerTrigger(slot));
+                }
+                ExternalCommand::SamplerStopAll => {
+                    let _ = self.engine.send(AudioCommand::SamplerStopAll);
+                }
+            }
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
             for (deck, state) in [(DeckId::A, &mut self.deck_a), (DeckId::B, &mut self.deck_b)] {
@@ -169,24 +324,133 @@ impl DjApp {
             return;
         }
 
-        let (play_a, play_b, w_down, p_down) = ctx.input(|i| {
+        let (
+            toggle_overlay,
+            play_a,
+            cue_a_down,
+            set_cue_a,
+            loop4_a,
+            play_b,
+            cue_b_down,
+            set_cue_b,
+            loop4_b,
+            hc_triggers,
+            pad_triggers,
+            stop_pads,
+            xf_left,
+            xf_right,
+            xf_center,
+            shift_held,
+        ) = ctx.input(|i| {
+            let hc = [
+                (i.key_pressed(Key::Num1), DeckId::A, 0usize),
+                (i.key_pressed(Key::Num2), DeckId::A, 1usize),
+                (i.key_pressed(Key::Num3), DeckId::A, 2usize),
+                (i.key_pressed(Key::Num4), DeckId::A, 3usize),
+                (i.key_pressed(Key::Num5), DeckId::B, 0usize),
+                (i.key_pressed(Key::Num6), DeckId::B, 1usize),
+                (i.key_pressed(Key::Num7), DeckId::B, 2usize),
+                (i.key_pressed(Key::Num8), DeckId::B, 3usize),
+            ];
+            let pads = [
+                i.key_pressed(Key::Z) || i.key_pressed(Key::F9),
+                i.key_pressed(Key::X) || i.key_pressed(Key::F10),
+                i.key_pressed(Key::C) || i.key_pressed(Key::F11),
+                i.key_pressed(Key::V) || i.key_pressed(Key::F12),
+                i.key_pressed(Key::B),
+                i.key_pressed(Key::N),
+                i.key_pressed(Key::M),
+                i.key_pressed(Key::Comma),
+            ];
             (
-                i.key_pressed(Key::Q),
-                i.key_pressed(Key::O),
-                i.key_down(Key::W),
-                i.key_down(Key::P),
+                i.key_pressed(Key::Tab),
+                i.key_pressed(Key::Q) || i.key_pressed(Key::F1),
+                i.key_down(Key::W) || i.key_down(Key::F2),
+                i.key_pressed(Key::F3),
+                i.key_pressed(Key::F4),
+                i.key_pressed(Key::O) || i.key_pressed(Key::F5),
+                i.key_down(Key::P) || i.key_down(Key::F6),
+                i.key_pressed(Key::F7),
+                i.key_pressed(Key::F8),
+                hc,
+                pads,
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::ArrowDown),
+                i.modifiers.shift,
             )
         });
 
+        if toggle_overlay {
+            self.show_shortcuts_window = !self.show_shortcuts_window;
+        }
         if play_a {
             let _ = self.engine.send(AudioCommand::TogglePlay(DeckId::A));
+        }
+        if set_cue_a {
+            let _ = self.engine.send(AudioCommand::SetCueHere(DeckId::A));
+        }
+        if loop4_a {
+            let _ = self.engine.send(AudioCommand::SetAutoLoop {
+                deck: DeckId::A,
+                beats: 4.0,
+            });
         }
         if play_b {
             let _ = self.engine.send(AudioCommand::TogglePlay(DeckId::B));
         }
+        if set_cue_b {
+            let _ = self.engine.send(AudioCommand::SetCueHere(DeckId::B));
+        }
+        if loop4_b {
+            let _ = self.engine.send(AudioCommand::SetAutoLoop {
+                deck: DeckId::B,
+                beats: 4.0,
+            });
+        }
 
-        Self::sync_cue_key(&mut self.engine, DeckId::A, &mut self.deck_a, w_down);
-        Self::sync_cue_key(&mut self.engine, DeckId::B, &mut self.deck_b, p_down);
+        for (pressed, deck, slot) in hc_triggers {
+            if pressed {
+                let _ = self.engine.send(AudioCommand::HotCueTrigger { deck, slot });
+            }
+        }
+        for (slot, pressed) in pad_triggers.iter().enumerate() {
+            if *pressed {
+                let _ = self.engine.send(AudioCommand::SamplerTrigger(slot));
+            }
+        }
+        if stop_pads {
+            let _ = self.engine.send(AudioCommand::SamplerStopAll);
+        }
+
+        if xf_left {
+            self.crossfader = if shift_held {
+                -1.0
+            } else {
+                (self.crossfader - 0.1).clamp(-1.0, 1.0)
+            };
+            let _ = self
+                .engine
+                .send(AudioCommand::SetCrossfader(self.crossfader));
+        }
+        if xf_right {
+            self.crossfader = if shift_held {
+                1.0
+            } else {
+                (self.crossfader + 0.1).clamp(-1.0, 1.0)
+            };
+            let _ = self
+                .engine
+                .send(AudioCommand::SetCrossfader(self.crossfader));
+        }
+        if xf_center {
+            self.crossfader = 0.0;
+            let _ = self.engine.send(AudioCommand::SetCrossfader(0.0));
+        }
+
+        Self::sync_cue_key(&mut self.engine, DeckId::A, &mut self.deck_a, cue_a_down);
+        Self::sync_cue_key(&mut self.engine, DeckId::B, &mut self.deck_b, cue_b_down);
     }
 
     fn sync_cue_key(
@@ -287,6 +551,37 @@ impl DjApp {
                         }
                     }
 
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("Teclado [Tab]").size(11.0))
+                                .fill(if self.show_shortcuts_window {
+                                    DECK_A_COLOR.gamma_multiply(0.75)
+                                } else {
+                                    Color32::from_rgb(42, 46, 56)
+                                }),
+                        )
+                        .clicked()
+                    {
+                        self.show_shortcuts_window = !self.show_shortcuts_window;
+                    }
+
+                    let ext_running = self.external.is_running();
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("Externo").size(11.0))
+                                .fill(if ext_running {
+                                    Color32::from_rgb(45, 155, 85)
+                                } else if self.show_external_window {
+                                    Color32::from_rgb(65, 72, 90)
+                                } else {
+                                    Color32::from_rgb(42, 46, 56)
+                                }),
+                        )
+                        .clicked()
+                    {
+                        self.show_external_window = !self.show_external_window;
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let peak_pct = (peak_master * 100.0).clamp(0.0, 100.0);
                         ui.label(
@@ -344,7 +639,7 @@ impl DjApp {
                     &hc_a,
                     loop_a,
                     DECK_A_COLOR,
-                    50.0,
+                    48.0,
                 ) {
                     let _ = self.engine.send(AudioCommand::Seek {
                         deck: DeckId::A,
@@ -360,7 +655,7 @@ impl DjApp {
                     &hc_b,
                     loop_b,
                     DECK_B_COLOR,
-                    50.0,
+                    48.0,
                 ) {
                     let _ = self.engine.send(AudioCommand::Seek {
                         deck: DeckId::B,
@@ -371,15 +666,20 @@ impl DjApp {
     }
 
     fn render_library_panel(&mut self, ctx: &egui::Context) {
+        let mut dir_changed = false;
+        let mut nav_dir: Option<PathBuf> = None;
+        let mut load_req: Option<(LoadTarget, PathBuf)> = None;
+
         egui::TopBottomPanel::bottom("library_panel")
             .resizable(true)
-            .default_height(185.0)
-            .min_height(110.0)
+            .default_height(170.0)
+            .min_height(100.0)
             .frame(egui::Frame::none().fill(PANEL_BG).inner_margin(egui::Margin::same(8.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Up").clicked() {
                         self.library.go_up();
+                        dir_changed = true;
                     }
                     if ui.button("Choose Folder").clicked() {
                         if let Some(folder) = rfd::FileDialog::new()
@@ -387,10 +687,19 @@ impl DjApp {
                             .pick_folder()
                         {
                             self.library.set_dir(folder);
+                            dir_changed = true;
                         }
                     }
                     if ui.button("Refresh").clicked() {
                         self.library.refresh();
+                    }
+
+                    if ui
+                        .button(format!("Target Pad: S{}", self.selected_pad_slot + 1))
+                        .on_hover_text("Click to cycle which Sampler pad (+S) loads into")
+                        .clicked()
+                    {
+                        self.selected_pad_slot = (self.selected_pad_slot + 1) % NUM_SAMPLER_PADS;
                     }
 
                     ui.label(
@@ -403,7 +712,7 @@ impl DjApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.library.search_query)
                                 .hint_text("Search tracks...")
-                                .desired_width(220.0),
+                                .desired_width(210.0),
                         );
                         ui.label("Filter:");
                     });
@@ -412,11 +721,11 @@ impl DjApp {
                 if let Some(err) = &self.library.last_error {
                     ui.label(egui::RichText::new(err).color(DECK_B_COLOR).size(11.5));
                 }
+                if let Some(cfg_err) = &self.last_config_error {
+                    ui.label(egui::RichText::new(cfg_err).color(CUE_COLOR).size(11.0));
+                }
 
                 ui.separator();
-
-                let mut nav_dir: Option<PathBuf> = None;
-                let mut load_req: Option<(DeckId, PathBuf)> = None;
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -440,11 +749,12 @@ impl DjApp {
                                                     .color(Color32::WHITE),
                                             )
                                             .fill(DECK_A_COLOR.gamma_multiply(0.75))
-                                            .min_size(Vec2::new(24.0, 20.0)),
+                                            .min_size(Vec2::new(22.0, 20.0)),
                                         )
                                         .clicked()
                                     {
-                                        load_req = Some((DeckId::A, entry.path.clone()));
+                                        load_req =
+                                            Some((LoadTarget::Deck(DeckId::A), entry.path.clone()));
                                     }
 
                                     if ui
@@ -455,11 +765,32 @@ impl DjApp {
                                                     .color(Color32::WHITE),
                                             )
                                             .fill(DECK_B_COLOR.gamma_multiply(0.75))
-                                            .min_size(Vec2::new(24.0, 20.0)),
+                                            .min_size(Vec2::new(22.0, 20.0)),
                                         )
                                         .clicked()
                                     {
-                                        load_req = Some((DeckId::B, entry.path.clone()));
+                                        load_req =
+                                            Some((LoadTarget::Deck(DeckId::B), entry.path.clone()));
+                                    }
+
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("+S")
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(Color32::BLACK),
+                                            )
+                                            .fill(CUE_COLOR.gamma_multiply(0.85))
+                                            .min_size(Vec2::new(26.0, 20.0)),
+                                        )
+                                        .on_hover_text("Load sound into selected Sampler Pad")
+                                        .clicked()
+                                    {
+                                        load_req = Some((
+                                            LoadTarget::SamplerPad(self.selected_pad_slot),
+                                            entry.path.clone(),
+                                        ));
                                     }
 
                                     if self.library.is_played(&entry.path) {
@@ -477,42 +808,69 @@ impl DjApp {
                             });
                         }
                     });
-
-                if let Some(dir) = nav_dir {
-                    self.library.set_dir(dir);
-                }
-                if let Some((deck, path)) = load_req {
-                    self.request_load_target(LoadTarget::Deck(deck), path);
-                }
             });
+
+        if let Some(dir) = nav_dir {
+            self.library.set_dir(dir);
+            dir_changed = true;
+        }
+        if dir_changed {
+            self.save_config();
+        }
+        if let Some((target, path)) = load_req {
+            self.request_load_target(target, path);
+        }
     }
 
     fn render_sampler_strip(&mut self, ctx: &egui::Context) {
         let mut load_pad_req: Option<(usize, PathBuf)> = None;
 
         egui::TopBottomPanel::bottom("sampler_strip")
-            .exact_height(38.0)
-            .frame(egui::Frame::none().fill(Color32::from_rgb(22, 25, 33)).inner_margin(egui::Margin::symmetric(10.0, 5.0)))
+            .exact_height(40.0)
+            .frame(egui::Frame::none().fill(Color32::from_rgb(22, 25, 33)).inner_margin(egui::Margin::symmetric(8.0, 5.0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
-                        egui::RichText::new("SAMPLER")
+                        egui::RichText::new("JINGLES")
                             .strong()
-                            .size(11.5)
+                            .size(11.0)
                             .color(CUE_COLOR),
                     );
 
                     for slot in 0..NUM_SAMPLER_PADS {
-                        let label = format!("{}: {}", slot + 1, self.sampler_labels[slot]);
-                        let btn = egui::Button::new(egui::RichText::new(label).size(11.0))
-                            .min_size(Vec2::new(78.0, 24.0))
+                        let label = format!(
+                            "{}: {} [{}]",
+                            slot + 1,
+                            self.sampler_labels[slot],
+                            PAD_KEY_HINTS[slot]
+                        );
+                        let btn = egui::Button::new(egui::RichText::new(label).size(10.5))
+                            .min_size(Vec2::new(82.0, 24.0))
                             .fill(Color32::from_rgb(44, 49, 62));
                         let resp = ui
                             .add(btn)
-                            .on_hover_text("Left-click: Trigger | Right-click: Load custom SFX/jingle");
+                            .on_hover_text("Clic: Disparar | Botón + o clic derecho: Subir tu sonido");
                         if resp.clicked() {
                             let _ = self.engine.send(AudioCommand::SamplerTrigger(slot));
                         } else if resp.secondary_clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Audio", &["mp3", "wav", "flac", "ogg", "aac", "m4a"])
+                                .set_directory(&self.library.current_dir)
+                                .pick_file()
+                            {
+                                load_pad_req = Some((slot, path));
+                            }
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("+").size(10.5).strong())
+                                    .min_size(Vec2::new(18.0, 24.0))
+                                    .fill(Color32::from_rgb(56, 64, 82)),
+                            )
+                            .on_hover_text("Subir audio/jingle propio a este pad")
+                            .clicked()
+                        {
                             if let Some(path) = rfd::FileDialog::new()
                                 .add_filter("Audio", &["mp3", "wav", "flac", "ogg", "aac", "m4a"])
                                 .set_directory(&self.library.current_dir)
@@ -525,9 +883,9 @@ impl DjApp {
 
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("STOP").size(11.0).strong())
+                            egui::Button::new(egui::RichText::new("STOP").size(10.5).strong())
                                 .fill(Color32::from_rgb(175, 55, 55))
-                                .min_size(Vec2::new(46.0, 24.0)),
+                                .min_size(Vec2::new(42.0, 24.0)),
                         )
                         .clicked()
                     {
@@ -547,7 +905,7 @@ impl DjApp {
                                 .engine
                                 .send(AudioCommand::SamplerSetVolume(self.sampler_volume));
                         }
-                        ui.label(egui::RichText::new("VOL").size(10.5));
+                        ui.label(egui::RichText::new("VOL").size(10.0));
                     });
                 });
             });
@@ -563,7 +921,7 @@ impl DjApp {
             .show(ctx, |ui| {
                 let total_w = ui.available_width();
                 let total_h = ui.available_height();
-                let mixer_w = (total_w * 0.28).clamp(255.0, 345.0);
+                let mixer_w = (total_w * 0.31).clamp(275.0, 380.0);
                 let deck_w = ((total_w - mixer_w - 16.0) * 0.5).max(230.0);
 
                 ui.horizontal_top(|ui| {
@@ -738,7 +1096,6 @@ impl DjApp {
 
                 ui.add_space(4.0);
 
-                // Overview waveform
                 if let Some(target_frame) = overview_waveform(
                     ui,
                     state.track.as_deref(),
@@ -1007,6 +1364,151 @@ impl DjApp {
         }
     }
 
+    fn render_channel_strip(
+        ui: &mut egui::Ui,
+        engine: &mut AudioEngine,
+        deck: DeckId,
+        state: &mut DeckUiState,
+        color: Color32,
+        title: &str,
+    ) {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(title).size(11.0).color(color));
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("PFL").size(10.0).strong())
+                            .fill(if state.pfl {
+                                color
+                            } else {
+                                Color32::from_rgb(40, 44, 54)
+                            })
+                            .min_size(Vec2::new(30.0, 16.0)),
+                    )
+                    .clicked()
+                {
+                    state.pfl = !state.pfl;
+                    let _ = engine.send(AudioCommand::SetDeckPfl {
+                        deck,
+                        enabled: state.pfl,
+                    });
+                }
+            });
+
+            let mut changed_eq = false;
+            changed_eq |= eq_band_row(ui, "HI", &mut state.eq_high, &mut state.kill_high);
+            changed_eq |= eq_band_row(ui, "MID", &mut state.eq_mid, &mut state.kill_mid);
+            changed_eq |= eq_band_row(ui, "LOW", &mut state.eq_low, &mut state.kill_low);
+            if changed_eq {
+                let _ = engine.send(AudioCommand::SetEq {
+                    deck,
+                    low: state.eq_low,
+                    mid: state.eq_mid,
+                    high: state.eq_high,
+                });
+                let _ = engine.send(AudioCommand::SetEqKill {
+                    deck,
+                    low: state.kill_low,
+                    mid: state.kill_mid,
+                    high: state.kill_high,
+                });
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("FLT").size(9.5));
+                let flt_resp =
+                    ui.add(egui::Slider::new(&mut state.filter, -1.0..=1.0).show_value(false));
+                if flt_resp.double_clicked() {
+                    state.filter = 0.0;
+                    let _ = engine.send(AudioCommand::SetFilter { deck, value: 0.0 });
+                } else if flt_resp.changed() {
+                    let _ = engine.send(AudioCommand::SetFilter {
+                        deck,
+                        value: state.filter,
+                    });
+                }
+            });
+
+            // Vocal / Instrumental Mid-Side DSP Isolator controls.
+            let mut changed_iso = false;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("VOC").size(9.5));
+                let r = ui.add(egui::Slider::new(&mut state.vocal, 0.0..=1.5).show_value(false));
+                if r.double_clicked() {
+                    state.vocal = 1.0;
+                    changed_iso = true;
+                } else if r.changed() {
+                    changed_iso = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("INS").size(9.5));
+                let r = ui.add(egui::Slider::new(&mut state.inst, 0.0..=1.5).show_value(false));
+                if r.double_clicked() {
+                    state.inst = 1.0;
+                    changed_iso = true;
+                } else if r.changed() {
+                    changed_iso = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                let acap_active = state.vocal > 0.8 && state.inst < 0.15;
+                let inst_active = state.inst > 0.8 && state.vocal < 0.15;
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("ACAP").size(9.0))
+                            .fill(if acap_active {
+                                Color32::from_rgb(45, 130, 185)
+                            } else {
+                                Color32::from_rgb(40, 44, 54)
+                            })
+                            .min_size(Vec2::new(34.0, 16.0)),
+                    )
+                    .clicked()
+                {
+                    state.vocal = 1.0;
+                    state.inst = 0.0;
+                    changed_iso = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("INST").size(9.0))
+                            .fill(if inst_active {
+                                Color32::from_rgb(175, 115, 45)
+                            } else {
+                                Color32::from_rgb(40, 44, 54)
+                            })
+                            .min_size(Vec2::new(34.0, 16.0)),
+                    )
+                    .clicked()
+                {
+                    state.vocal = 0.0;
+                    state.inst = 1.0;
+                    changed_iso = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("FULL").size(9.0))
+                            .min_size(Vec2::new(32.0, 16.0)),
+                    )
+                    .clicked()
+                {
+                    state.vocal = 1.0;
+                    state.inst = 1.0;
+                    changed_iso = true;
+                }
+            });
+
+            if changed_iso {
+                let _ = engine.send(AudioCommand::SetVocalInst {
+                    deck,
+                    vocal: state.vocal,
+                    inst: state.inst,
+                });
+            }
+        });
+    }
+
     fn render_mixer_panel(&mut self, ui: &mut egui::Ui) {
         let telemetry = Arc::clone(self.engine.telemetry());
         let peak_a = telemetry.peak_a();
@@ -1017,170 +1519,31 @@ impl DjApp {
             .fill(PANEL_BG)
             .rounding(6.0)
             .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(52, 56, 70)))
-            .inner_margin(egui::Margin::same(10.0))
+            .inner_margin(egui::Margin::same(8.0))
             .show(ui, |ui| {
-                ui.label(egui::RichText::new("MIXER").strong().size(13.0));
-                ui.add_space(4.0);
+                ui.label(egui::RichText::new("MIXER").strong().size(12.5));
+                ui.add_space(2.0);
 
                 ui.columns(2, |cols| {
-                    // Channel A EQ + Filter + PFL
-                    cols[0].vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("EQ A").size(11.0).color(DECK_A_COLOR));
-                            if ui
-                                .add(
-                                    egui::Button::new(egui::RichText::new("PFL").size(10.0).strong())
-                                        .fill(if self.deck_a.pfl {
-                                            DECK_A_COLOR
-                                        } else {
-                                            Color32::from_rgb(40, 44, 54)
-                                        })
-                                        .min_size(Vec2::new(32.0, 16.0)),
-                                )
-                                .clicked()
-                            {
-                                self.deck_a.pfl = !self.deck_a.pfl;
-                                let _ = self.engine.send(AudioCommand::SetDeckPfl {
-                                    deck: DeckId::A,
-                                    enabled: self.deck_a.pfl,
-                                });
-                            }
-                        });
-                        let mut changed_eq = false;
-                        changed_eq |= eq_band_row(
-                            ui,
-                            "HI",
-                            &mut self.deck_a.eq_high,
-                            &mut self.deck_a.kill_high,
-                        );
-                        changed_eq |= eq_band_row(
-                            ui,
-                            "MID",
-                            &mut self.deck_a.eq_mid,
-                            &mut self.deck_a.kill_mid,
-                        );
-                        changed_eq |= eq_band_row(
-                            ui,
-                            "LOW",
-                            &mut self.deck_a.eq_low,
-                            &mut self.deck_a.kill_low,
-                        );
-                        if changed_eq {
-                            let _ = self.engine.send(AudioCommand::SetEq {
-                                deck: DeckId::A,
-                                low: self.deck_a.eq_low,
-                                mid: self.deck_a.eq_mid,
-                                high: self.deck_a.eq_high,
-                            });
-                            let _ = self.engine.send(AudioCommand::SetEqKill {
-                                deck: DeckId::A,
-                                low: self.deck_a.kill_low,
-                                mid: self.deck_a.kill_mid,
-                                high: self.deck_a.kill_high,
-                            });
-                        }
-
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("FLT").size(10.0));
-                            let flt_resp = ui.add(
-                                egui::Slider::new(&mut self.deck_a.filter, -1.0..=1.0)
-                                    .show_value(false),
-                            );
-                            if flt_resp.double_clicked() {
-                                self.deck_a.filter = 0.0;
-                                let _ = self.engine.send(AudioCommand::SetFilter {
-                                    deck: DeckId::A,
-                                    value: 0.0,
-                                });
-                            } else if flt_resp.changed() {
-                                let _ = self.engine.send(AudioCommand::SetFilter {
-                                    deck: DeckId::A,
-                                    value: self.deck_a.filter,
-                                });
-                            }
-                        });
-                    });
-
-                    // Channel B EQ + Filter + PFL
-                    cols[1].vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("EQ B").size(11.0).color(DECK_B_COLOR));
-                            if ui
-                                .add(
-                                    egui::Button::new(egui::RichText::new("PFL").size(10.0).strong())
-                                        .fill(if self.deck_b.pfl {
-                                            DECK_B_COLOR
-                                        } else {
-                                            Color32::from_rgb(40, 44, 54)
-                                        })
-                                        .min_size(Vec2::new(32.0, 16.0)),
-                                )
-                                .clicked()
-                            {
-                                self.deck_b.pfl = !self.deck_b.pfl;
-                                let _ = self.engine.send(AudioCommand::SetDeckPfl {
-                                    deck: DeckId::B,
-                                    enabled: self.deck_b.pfl,
-                                });
-                            }
-                        });
-                        let mut changed_eq = false;
-                        changed_eq |= eq_band_row(
-                            ui,
-                            "HI",
-                            &mut self.deck_b.eq_high,
-                            &mut self.deck_b.kill_high,
-                        );
-                        changed_eq |= eq_band_row(
-                            ui,
-                            "MID",
-                            &mut self.deck_b.eq_mid,
-                            &mut self.deck_b.kill_mid,
-                        );
-                        changed_eq |= eq_band_row(
-                            ui,
-                            "LOW",
-                            &mut self.deck_b.eq_low,
-                            &mut self.deck_b.kill_low,
-                        );
-                        if changed_eq {
-                            let _ = self.engine.send(AudioCommand::SetEq {
-                                deck: DeckId::B,
-                                low: self.deck_b.eq_low,
-                                mid: self.deck_b.eq_mid,
-                                high: self.deck_b.eq_high,
-                            });
-                            let _ = self.engine.send(AudioCommand::SetEqKill {
-                                deck: DeckId::B,
-                                low: self.deck_b.kill_low,
-                                mid: self.deck_b.kill_mid,
-                                high: self.deck_b.kill_high,
-                            });
-                        }
-
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("FLT").size(10.0));
-                            let flt_resp = ui.add(
-                                egui::Slider::new(&mut self.deck_b.filter, -1.0..=1.0)
-                                    .show_value(false),
-                            );
-                            if flt_resp.double_clicked() {
-                                self.deck_b.filter = 0.0;
-                                let _ = self.engine.send(AudioCommand::SetFilter {
-                                    deck: DeckId::B,
-                                    value: 0.0,
-                                });
-                            } else if flt_resp.changed() {
-                                let _ = self.engine.send(AudioCommand::SetFilter {
-                                    deck: DeckId::B,
-                                    value: self.deck_b.filter,
-                                });
-                            }
-                        });
-                    });
+                    Self::render_channel_strip(
+                        &mut cols[0],
+                        &mut self.engine,
+                        DeckId::A,
+                        &mut self.deck_a,
+                        DECK_A_COLOR,
+                        "EQ A",
+                    );
+                    Self::render_channel_strip(
+                        &mut cols[1],
+                        &mut self.engine,
+                        DeckId::B,
+                        &mut self.deck_b,
+                        DECK_B_COLOR,
+                        "EQ B",
+                    );
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(4.0);
 
@@ -1188,7 +1551,7 @@ impl DjApp {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("CH A").size(10.5));
+                        ui.label(egui::RichText::new("CH A").size(10.0));
                         let resp_a = ui.add(
                             egui::Slider::new(&mut self.deck_a.gain, 0.0..=2.0)
                                 .vertical()
@@ -1208,12 +1571,12 @@ impl DjApp {
                         }
                     });
 
-                    vu_meter(ui, peak_a, Vec2::new(14.0, 86.0));
-                    vu_meter(ui, peak_m, Vec2::new(14.0, 86.0));
-                    vu_meter(ui, peak_b, Vec2::new(14.0, 86.0));
+                    vu_meter(ui, peak_a, Vec2::new(14.0, 68.0));
+                    vu_meter(ui, peak_m, Vec2::new(14.0, 68.0));
+                    vu_meter(ui, peak_b, Vec2::new(14.0, 68.0));
 
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("CH B").size(10.5));
+                        ui.label(egui::RichText::new("CH B").size(10.0));
                         let resp_b = ui.add(
                             egui::Slider::new(&mut self.deck_b.gain, 0.0..=2.0)
                                 .vertical()
@@ -1234,9 +1597,9 @@ impl DjApp {
                     });
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("CROSSFADER").size(10.5));
+                    ui.label(egui::RichText::new("CROSSFADER").size(10.0));
                     let curve_lbl = match self.crossfader_curve {
                         CrossfaderCurve::ConstantPower => "PWR",
                         CrossfaderCurve::Smooth => "SMOOTH",
@@ -1272,6 +1635,201 @@ impl DjApp {
                 }
             });
     }
+
+    fn render_floating_shortcuts(&mut self, ctx: &egui::Context) {
+        if !self.show_shortcuts_window {
+            return;
+        }
+        let mut open = self.show_shortcuts_window;
+        egui::Window::new("Teclado Rapido (VDJ)")
+            .open(&mut open)
+            .collapsible(true)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Tocá cualquier botón o usá el teclado (desactivado al escribir en Filter):")
+                        .size(11.0)
+                        .color(Color32::GRAY),
+                );
+                ui.add_space(4.0);
+
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        ui.label(egui::RichText::new("DECK A").strong().color(DECK_A_COLOR));
+                        if ui.button("[F1 / Q] Play / Pause A").clicked() {
+                            let _ = self.engine.send(AudioCommand::TogglePlay(DeckId::A));
+                        }
+                        if ui.button("[F2 / W] Cue Preview A").clicked() {
+                            let _ = self.engine.send(AudioCommand::CuePress(DeckId::A));
+                            let _ = self.engine.send(AudioCommand::CueRelease(DeckId::A));
+                        }
+                        if ui.button("[F3] Set Cue A").clicked() {
+                            let _ = self.engine.send(AudioCommand::SetCueHere(DeckId::A));
+                        }
+                        if ui.button("[F4] Loop 4 Beats A").clicked() {
+                            let _ = self.engine.send(AudioCommand::SetAutoLoop {
+                                deck: DeckId::A,
+                                beats: 4.0,
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            for slot in 0..4 {
+                                if ui.button(format!("[{}] HC{}", slot + 1, slot + 1)).clicked() {
+                                    let _ = self.engine.send(AudioCommand::HotCueTrigger {
+                                        deck: DeckId::A,
+                                        slot,
+                                    });
+                                }
+                            }
+                        });
+                    });
+
+                    cols[1].vertical(|ui| {
+                        ui.label(egui::RichText::new("DECK B").strong().color(DECK_B_COLOR));
+                        if ui.button("[F5 / O] Play / Pause B").clicked() {
+                            let _ = self.engine.send(AudioCommand::TogglePlay(DeckId::B));
+                        }
+                        if ui.button("[F6 / P] Cue Preview B").clicked() {
+                            let _ = self.engine.send(AudioCommand::CuePress(DeckId::B));
+                            let _ = self.engine.send(AudioCommand::CueRelease(DeckId::B));
+                        }
+                        if ui.button("[F7] Set Cue B").clicked() {
+                            let _ = self.engine.send(AudioCommand::SetCueHere(DeckId::B));
+                        }
+                        if ui.button("[F8] Loop 4 Beats B").clicked() {
+                            let _ = self.engine.send(AudioCommand::SetAutoLoop {
+                                deck: DeckId::B,
+                                beats: 4.0,
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            for slot in 0..4 {
+                                if ui.button(format!("[{}] HC{}", slot + 5, slot + 1)).clicked() {
+                                    let _ = self.engine.send(AudioCommand::HotCueTrigger {
+                                        deck: DeckId::B,
+                                        slot,
+                                    });
+                                }
+                            }
+                        });
+                    });
+                });
+
+                ui.separator();
+                ui.label(egui::RichText::new("SAMPLER & MIXER").strong().color(CUE_COLOR));
+                ui.horizontal_wrapped(|ui| {
+                    for slot in 0..NUM_SAMPLER_PADS {
+                        let f_hint = if slot < 4 {
+                            format!(" / F{}", slot + 9)
+                        } else {
+                            String::new()
+                        };
+                        if ui
+                            .button(format!("[{}{}] {}", PAD_KEY_HINTS[slot], f_hint, self.sampler_labels[slot]))
+                            .clicked()
+                        {
+                            let _ = self.engine.send(AudioCommand::SamplerTrigger(slot));
+                        }
+                    }
+                    if ui.button("[Esc] Stop Pads").clicked() {
+                        let _ = self.engine.send(AudioCommand::SamplerStopAll);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("[←] XF Izq").clicked() {
+                        self.crossfader = (self.crossfader - 0.2).clamp(-1.0, 1.0);
+                        let _ = self.engine.send(AudioCommand::SetCrossfader(self.crossfader));
+                    }
+                    if ui.button("[↓] XF Centro").clicked() {
+                        self.crossfader = 0.0;
+                        let _ = self.engine.send(AudioCommand::SetCrossfader(0.0));
+                    }
+                    if ui.button("[→] XF Der").clicked() {
+                        self.crossfader = (self.crossfader + 0.2).clamp(-1.0, 1.0);
+                        let _ = self.engine.send(AudioCommand::SetCrossfader(self.crossfader));
+                    }
+                    ui.label(egui::RichText::new("Shift+←/→: Corte rápido | Tab: Ocultar").size(10.5).color(Color32::GRAY));
+                });
+            });
+        self.show_shortcuts_window = open;
+    }
+
+    fn render_external_window(&mut self, ctx: &egui::Context) {
+        if !self.show_external_window {
+            return;
+        }
+        let mut open = self.show_external_window;
+        let mut port_changed = false;
+
+        egui::Window::new("Control Externo (OSC / UDP)")
+            .open(&mut open)
+            .collapsible(true)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Conectá TouchOSC (celular/tablet), Stream Deck o scripts locales por red:")
+                        .size(11.5),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Puerto UDP:");
+                    ui.add(egui::DragValue::new(&mut self.external_port_edit).range(1024..=65535));
+                    if self.external.is_running() {
+                        if ui.button("Detener").clicked() {
+                            self.external.stop();
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("Escuchando en 0.0.0.0:{}", self.external.port()))
+                                .color(Color32::from_rgb(75, 220, 110)),
+                        );
+                    } else {
+                        if ui.button("Iniciar").clicked() {
+                            self.external.start(self.external_port_edit);
+                            port_changed = true;
+                        }
+                        ui.label(egui::RichText::new("Detenido").color(Color32::GRAY));
+                    }
+                });
+
+                if let Some(err) = &self.external.last_error {
+                    ui.label(egui::RichText::new(err).color(DECK_B_COLOR).size(11.0));
+                }
+                if let Some(last) = &self.external.last_message {
+                    ui.label(
+                        egui::RichText::new(format!("Último comando: {last}"))
+                            .monospace()
+                            .size(11.0)
+                            .color(CUE_COLOR),
+                    );
+                }
+
+                ui.separator();
+                ui.label(egui::RichText::new("Rutas OSC 1.0 soportadas:").strong().size(11.0));
+                ui.label(
+                    egui::RichText::new(
+                        "/deck/a/play, /deck/a/cue, /deck/b/play, /deck/b/cue\n\
+                         /mixer/crossfader (-1..1), /deck/{a|b}/gain (0..2), /deck/{a|b}/filter (-1..1)\n\
+                         /deck/{a|b}/vocal (0..1.5), /deck/{a|b}/inst (0..1.5)\n\
+                         /sampler/pad/1..8, /sampler/stop",
+                    )
+                    .monospace()
+                    .size(10.5),
+                );
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Comandos UDP texto plano:").strong().size(11.0));
+                ui.label(
+                    egui::RichText::new(
+                        "play_a | cue_a | play_b | cue_b | crossfader -0.5 | vocal_a 0.0 | pad 1 | stop_pads",
+                    )
+                    .monospace()
+                    .size(10.5),
+                );
+            });
+
+        self.show_external_window = open;
+        if port_changed {
+            self.save_config();
+        }
+    }
 }
 
 impl Default for DjApp {
@@ -1284,6 +1842,7 @@ impl eframe::App for DjApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.engine.collect_garbage();
         self.poll_loader();
+        self.poll_external_commands();
 
         let telemetry = Arc::clone(self.engine.telemetry());
         let active_a = telemetry.is_active(DeckId::A);
@@ -1304,10 +1863,13 @@ impl eframe::App for DjApp {
 
         self.render_top_bar(ctx);
         self.render_parallel_waveforms(ctx);
-        // Bottom panels stack upward: Library sits at the very bottom, Sampler strip directly above it.
+        // Bottom panels stack upward: Library sits at the very bottom, Jingles strip directly above it.
         self.render_library_panel(ctx);
         self.render_sampler_strip(ctx);
         self.render_booth(ctx);
+
+        self.render_floating_shortcuts(ctx);
+        self.render_external_window(ctx);
 
         let interval = if active_a || active_b || self.deck_a.loading || self.deck_b.loading {
             Duration::from_millis(33)
