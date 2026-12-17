@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::analysis::loader::TrackData;
-use crate::audio::dsp::{BipolarFilter, OnePoleSmoother, ThreeBandEq};
+use crate::audio::dsp::{BipolarFilter, OnePoleSmoother, ThreeBandEq, VocalIsolator};
 
 /// Number of Hot Cue slots per deck.
 pub const NUM_HOT_CUES: usize = 8;
@@ -119,6 +119,7 @@ pub struct Deck {
     pitch_bend: f64,
     gain: OnePoleSmoother,
     eq: ThreeBandEq,
+    vocal_iso: VocalIsolator,
     filter: BipolarFilter,
     env: OnePoleSmoother,
     output_sample_rate: f64,
@@ -142,6 +143,7 @@ impl Deck {
             pitch_bend: 0.0,
             gain: OnePoleSmoother::new(1.0, GAIN_SMOOTH_MS, fs),
             eq: ThreeBandEq::new(fs),
+            vocal_iso: VocalIsolator::new(fs),
             filter: BipolarFilter::new(fs),
             env: OnePoleSmoother::new(0.0, TRANSPORT_ENV_MS, fs),
             output_sample_rate: fs,
@@ -159,6 +161,7 @@ impl Deck {
         self.gain.set_time_ms(GAIN_SMOOTH_MS, fs);
         self.env.set_time_ms(TRANSPORT_ENV_MS, fs);
         self.eq.set_sample_rate(fs);
+        self.vocal_iso.set_sample_rate(fs);
         self.filter.set_sample_rate(fs);
         self.peak_decay = (-1.0 / (0.15 * fs)).exp() as f32;
     }
@@ -173,6 +176,7 @@ impl Deck {
         self.cue_previewing = false;
         self.env.snap(0.0);
         self.eq.reset();
+        self.vocal_iso.reset();
         self.filter.reset();
         self.peak_meter = 0.0;
         self.hot_cues = [None; NUM_HOT_CUES];
@@ -265,6 +269,10 @@ impl Deck {
 
     pub fn set_filter(&mut self, value: f32) {
         self.filter.set_value(value);
+    }
+
+    pub fn set_vocal_inst(&mut self, vocal: f32, inst: f32) {
+        self.vocal_iso.set_gains(vocal, inst);
     }
 
     pub fn set_pfl(&mut self, enabled: bool) {
@@ -465,7 +473,8 @@ impl Deck {
         };
 
         let (eq_l, eq_r) = self.eq.process_stereo(raw_l, raw_r);
-        let (flt_l, flt_r) = self.filter.process_stereo(eq_l, eq_r);
+        let (iso_l, iso_r) = self.vocal_iso.process_stereo(eq_l, eq_r);
+        let (flt_l, flt_r) = self.filter.process_stereo(iso_l, iso_r);
         let out_l = flt_l * gain;
         let out_r = flt_r * gain;
 

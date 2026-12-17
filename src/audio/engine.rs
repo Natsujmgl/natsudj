@@ -66,6 +66,11 @@ pub enum AudioCommand {
         deck: DeckId,
         value: f32,
     },
+    SetVocalInst {
+        deck: DeckId,
+        vocal: f32,
+        inst: f32,
+    },
     SetCrossfader(f32),
     SetCrossfaderCurve(CrossfaderCurve),
     SetMasterGain(f32),
@@ -393,6 +398,9 @@ impl RtMixerState {
                     high,
                 } => self.deck_mut(deck).set_eq_kills(low, mid, high),
                 AudioCommand::SetFilter { deck, value } => self.deck_mut(deck).set_filter(value),
+                AudioCommand::SetVocalInst { deck, vocal, inst } => {
+                    self.deck_mut(deck).set_vocal_inst(vocal, inst);
+                }
                 AudioCommand::SetCrossfader(x) => self.crossfader.set_target(x.clamp(-1.0, 1.0)),
                 AudioCommand::SetCrossfaderCurve(curve) => self.crossfader_curve = curve,
                 AudioCommand::SetMasterGain(g) => self.master_gain.set_target(g.clamp(0.0, 1.5)),

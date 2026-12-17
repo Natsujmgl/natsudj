@@ -458,6 +458,91 @@ impl BipolarFilter {
     }
 }
 
+const VOCAL_LOW_HZ: f64 = 250.0;
+const VOCAL_HIGH_HZ: f64 = 4000.0;
+const VOCAL_SMOOTH_MS: f64 = 8.0;
+
+/// Phase-aligned Mid/Side vocal (250 Hz - 4000 Hz center) vs instrumental isolator.
+#[derive(Clone, Debug)]
+pub struct VocalIsolator {
+    lp_low: Lr4Stage,
+    hp_low: Lr4Stage,
+    ap_low: Biquad,
+    lp_vocal: Lr4Stage,
+    hp_air: Lr4Stage,
+    side_ap_low: Biquad,
+    side_ap_high: Biquad,
+    vocal_gain: OnePoleSmoother,
+    inst_gain: OnePoleSmoother,
+}
+
+impl VocalIsolator {
+    pub fn new(sample_rate: f64) -> Self {
+        let fs = sample_rate.max(1.0);
+        Self {
+            lp_low: Lr4Stage::lowpass(fs, VOCAL_LOW_HZ),
+            hp_low: Lr4Stage::highpass(fs, VOCAL_LOW_HZ),
+            ap_low: Biquad::allpass(fs, VOCAL_HIGH_HZ, FRAC_1_SQRT_2),
+            lp_vocal: Lr4Stage::lowpass(fs, VOCAL_HIGH_HZ),
+            hp_air: Lr4Stage::highpass(fs, VOCAL_HIGH_HZ),
+            side_ap_low: Biquad::allpass(fs, VOCAL_LOW_HZ, FRAC_1_SQRT_2),
+            side_ap_high: Biquad::allpass(fs, VOCAL_HIGH_HZ, FRAC_1_SQRT_2),
+            vocal_gain: OnePoleSmoother::new(1.0, VOCAL_SMOOTH_MS, fs),
+            inst_gain: OnePoleSmoother::new(1.0, VOCAL_SMOOTH_MS, fs),
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f64) {
+        let fs = sample_rate.max(1.0);
+        self.lp_low = Lr4Stage::lowpass(fs, VOCAL_LOW_HZ);
+        self.hp_low = Lr4Stage::highpass(fs, VOCAL_LOW_HZ);
+        self.ap_low = Biquad::allpass(fs, VOCAL_HIGH_HZ, FRAC_1_SQRT_2);
+        self.lp_vocal = Lr4Stage::lowpass(fs, VOCAL_HIGH_HZ);
+        self.hp_air = Lr4Stage::highpass(fs, VOCAL_HIGH_HZ);
+        self.side_ap_low = Biquad::allpass(fs, VOCAL_LOW_HZ, FRAC_1_SQRT_2);
+        self.side_ap_high = Biquad::allpass(fs, VOCAL_HIGH_HZ, FRAC_1_SQRT_2);
+        self.vocal_gain.set_time_ms(VOCAL_SMOOTH_MS, fs);
+        self.inst_gain.set_time_ms(VOCAL_SMOOTH_MS, fs);
+    }
+
+    pub fn set_gains(&mut self, vocal: f32, inst: f32) {
+        self.vocal_gain.set_target(vocal.clamp(0.0, 1.5));
+        self.inst_gain.set_target(inst.clamp(0.0, 1.5));
+    }
+
+    pub fn reset(&mut self) {
+        self.lp_low.reset();
+        self.hp_low.reset();
+        self.ap_low.reset();
+        self.lp_vocal.reset();
+        self.hp_air.reset();
+        self.side_ap_low.reset();
+        self.side_ap_high.reset();
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let mid = 0.5 * (left as f64 + right as f64);
+        let side = 0.5 * (left as f64 - right as f64);
+
+        let low_raw = self.lp_low.process(mid);
+        let mid_hi = self.hp_low.process(mid);
+        let mid_low = self.ap_low.process(low_raw);
+        let mid_vocal = self.lp_vocal.process(mid_hi);
+        let mid_air = self.hp_air.process(mid_hi);
+
+        let side_aligned = self.side_ap_high.process(self.side_ap_low.process(side));
+
+        let gv = self.vocal_gain.next() as f64;
+        let gi = self.inst_gain.next() as f64;
+
+        let out_mid = (mid_low + mid_air) * gi + mid_vocal * gv;
+        let out_side = side_aligned * gi;
+
+        ((out_mid + out_side) as f32, (out_mid - out_side) as f32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,5 +732,92 @@ mod tests {
             hpf_atten >= 18.0,
             "HPF at +0.8 attenuation too low: {hpf_atten:.2} dB"
         );
+    }
+
+    #[test]
+    fn test_vocal_isolator_flat_and_separation() {
+        let fs = 48_000.0;
+        let total = 48_000;
+        let settle = 12_000;
+
+        // 1. Neutral (1.0, 1.0): asymmetric composite stereo signal stays flat within ±0.5 dB.
+        let mut neutral = VocalIsolator::new(fs);
+        let mut in_l = Vec::with_capacity(total);
+        let mut in_r = Vec::with_capacity(total);
+        let mut out_l = Vec::with_capacity(total);
+        let mut out_r = Vec::with_capacity(total);
+
+        for n in 0..total {
+            let t = n as f64 / fs;
+            let bass = 0.25 * (2.0 * PI * 80.0 * t).sin();
+            let center_vox = 0.25 * (2.0 * PI * 1000.0 * t).sin();
+            let left_only = 0.25 * (2.0 * PI * 1000.0 * t).sin();
+            let air = 0.25 * (2.0 * PI * 6000.0 * t).sin();
+            let xl = (bass + center_vox + left_only + air) as f32;
+            let xr = (bass + center_vox + air) as f32;
+            in_l.push(xl);
+            in_r.push(xr);
+            let (yl, yr) = neutral.process_stereo(xl, xr);
+            out_l.push(yl);
+            out_r.push(yr);
+        }
+        let diff_l = db_diff(rms(&out_l[settle..]), rms(&in_l[settle..]));
+        let diff_r = db_diff(rms(&out_r[settle..]), rms(&in_r[settle..]));
+        assert!(diff_l.abs() <= 0.5, "neutral L out of bounds: {diff_l:.4} dB");
+        assert!(diff_r.abs() <= 0.5, "neutral R out of bounds: {diff_r:.4} dB");
+
+        // 2. Instrumental mode (0.0, 1.0): cuts center 1000 Hz >= 20 dB, preserves 80 Hz center & pure-Side 1000 Hz.
+        let mut inst_only = VocalIsolator::new(fs);
+        inst_only.set_gains(0.0, 1.0);
+        let (mut in_c, mut out_c) = (Vec::with_capacity(total), Vec::with_capacity(total));
+        let (mut in_b, mut out_b) = (Vec::with_capacity(total), Vec::with_capacity(total));
+        let (mut in_s, mut out_s) = (Vec::with_capacity(total), Vec::with_capacity(total));
+        for n in 0..total {
+            let t = n as f64 / fs;
+            let c1k = (0.5 * (2.0 * PI * 1000.0 * t).sin()) as f32;
+            in_c.push(c1k);
+            out_c.push(inst_only.process_stereo(c1k, c1k).0);
+        }
+        assert!(
+            -db_diff(rms(&out_c[settle..]), rms(&in_c[settle..])) >= 20.0,
+            "center 1 kHz not cut in instrumental mode"
+        );
+
+        let mut inst_bass = VocalIsolator::new(fs);
+        inst_bass.set_gains(0.0, 1.0);
+        let mut inst_side = VocalIsolator::new(fs);
+        inst_side.set_gains(0.0, 1.0);
+        for n in 0..total {
+            let t = n as f64 / fs;
+            let bass = (0.5 * (2.0 * PI * 80.0 * t).sin()) as f32;
+            in_b.push(bass);
+            out_b.push(inst_bass.process_stereo(bass, bass).0);
+
+            let side = (0.5 * (2.0 * PI * 1000.0 * t).sin()) as f32;
+            in_s.push(side);
+            out_s.push(inst_side.process_stereo(side, -side).0);
+        }
+        assert!(db_diff(rms(&out_b[settle..]), rms(&in_b[settle..])).abs() <= 1.0);
+        assert!(db_diff(rms(&out_s[settle..]), rms(&in_s[settle..])).abs() <= 1.0);
+
+        // 3. Vocal solo mode (1.0, 0.0): preserves center 1000 Hz within ±1.0 dB, cuts 80 Hz & pure-Side 1000 Hz >= 20 dB.
+        let mut vox_c = VocalIsolator::new(fs);
+        vox_c.set_gains(1.0, 0.0);
+        let mut vox_b = VocalIsolator::new(fs);
+        vox_b.set_gains(1.0, 0.0);
+        let mut vox_s = VocalIsolator::new(fs);
+        vox_s.set_gains(1.0, 0.0);
+        let (mut vc_out, mut vb_out, mut vs_out) = (Vec::new(), Vec::new(), Vec::new());
+        for n in 0..total {
+            let t = n as f64 / fs;
+            let c1k = (0.5 * (2.0 * PI * 1000.0 * t).sin()) as f32;
+            let bass = (0.5 * (2.0 * PI * 80.0 * t).sin()) as f32;
+            vc_out.push(vox_c.process_stereo(c1k, c1k).0);
+            vb_out.push(vox_b.process_stereo(bass, bass).0);
+            vs_out.push(vox_s.process_stereo(c1k, -c1k).0);
+        }
+        assert!(db_diff(rms(&vc_out[settle..]), rms(&in_c[settle..])).abs() <= 1.0);
+        assert!(-db_diff(rms(&vb_out[settle..]), rms(&in_b[settle..])) >= 20.0);
+        assert!(-db_diff(rms(&vs_out[settle..]), rms(&in_s[settle..])) >= 20.0);
     }
 }
