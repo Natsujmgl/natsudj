@@ -9,8 +9,8 @@
 - S15 (UI Upgrade): Per-deck `VOC`/`INST` sliders + `ACAP`/`INST`/`FULL` quick toggles; explicit `+` upload button on each Sampler pad + `+Pad` from Library; VDJ-style keyboard shortcuts (`F1–F12`, `1–8`, `Z..M`, Arrows, `Esc`, `Tab`) + clickable Floating Keyboard window ("Teclado Volador"); Floating MIDI Learn window; Top bar `Teclado` & `MIDI` buttons.
 
 ## Tasks
-- [x] T12: Mid/Side Vocal/Instrumental Isolator (`src/audio/dsp.rs`, `src/audio/deck.rs`, `src/audio/engine.rs`) | Specs: S12 | Route: inline | Commit: pending
-- [ ] T13: Portable Config Persistence (`src/config/mod.rs`) | Specs: S13 | Route: inline | Commit: pending
+- [x] T12: Mid/Side Vocal/Instrumental Isolator (`src/audio/dsp.rs`, `src/audio/deck.rs`, `src/audio/engine.rs`) | Specs: S12 | Route: inline | Commit: d3fac6b
+- [x] T13: Portable Config Persistence (`src/config/mod.rs`) | Specs: S13 | Route: inline | Commit: pending
 - [ ] T14: External MIDI Controller Support (`Cargo.toml`, `src/midi/mod.rs`) | Specs: S14 | Route: inline | Commit: pending
 - [ ] T15: UI Integration & Final Hardening (`src/ui/app.rs`, `src/main.rs`) | Specs: S15 | Route: inline | Commit: pending
 

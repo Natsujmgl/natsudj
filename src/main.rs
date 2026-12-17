@@ -1,5 +1,6 @@
 mod analysis;
 mod audio;
+mod config;
 mod library;
 mod ui;
 
