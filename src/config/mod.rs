@@ -6,20 +6,13 @@ use directories::ProjectDirs;
 use crate::audio::sampler::NUM_SAMPLER_PADS;
 
 const CONFIG_FILENAME: &str = "rustdj.cfg";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedMidiBinding {
-    pub action: String,
-    pub channel: u8,
-    pub is_cc: bool,
-    pub number: u8,
-}
+pub const DEFAULT_EXTERNAL_PORT: u16 = 9000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppConfig {
     pub last_dir: Option<PathBuf>,
     pub sampler_paths: [Option<PathBuf>; NUM_SAMPLER_PADS],
-    pub midi_bindings: Vec<SavedMidiBinding>,
+    pub external_port: u16,
 }
 
 impl Default for AppConfig {
@@ -27,7 +20,7 @@ impl Default for AppConfig {
         Self {
             last_dir: None,
             sampler_paths: std::array::from_fn(|_| None),
-            midi_bindings: Vec::new(),
+            external_port: DEFAULT_EXTERNAL_PORT,
         }
     }
 }
@@ -71,13 +64,7 @@ impl AppConfig {
                 }
             }
         }
-        for b in &self.midi_bindings {
-            let kind = if b.is_cc { "cc" } else { "note" };
-            out.push_str(&format!(
-                "midi={}|{}|{}|{}\n",
-                b.action, b.channel, kind, b.number
-            ));
-        }
+        out.push_str(&format!("external_port={}\n", self.external_port));
         out
     }
 
@@ -99,26 +86,11 @@ impl AppConfig {
                         cfg.sampler_paths[idx] = Some(PathBuf::from(val));
                     }
                 }
-            } else if key == "midi" {
-                let parts: Vec<&str> = val.split('|').collect();
-                if parts.len() == 4 {
-                    let Ok(channel) = parts[1].parse::<u8>() else {
-                        continue;
-                    };
-                    let is_cc = match parts[2] {
-                        "cc" => true,
-                        "note" => false,
-                        _ => continue,
-                    };
-                    let Ok(number) = parts[3].parse::<u8>() else {
-                        continue;
-                    };
-                    cfg.midi_bindings.push(SavedMidiBinding {
-                        action: parts[0].to_string(),
-                        channel,
-                        is_cc,
-                        number,
-                    });
+            } else if key == "external_port" {
+                if let Ok(port) = val.parse::<u16>() {
+                    if port > 0 {
+                        cfg.external_port = port;
+                    }
                 }
             }
         }
@@ -166,22 +138,11 @@ mod tests {
     fn test_config_roundtrip() {
         let mut cfg = AppConfig {
             last_dir: Some(PathBuf::from("/music/sets")),
+            external_port: 9123,
             ..Default::default()
         };
         cfg.sampler_paths[0] = Some(PathBuf::from("/sfx/airhorn.wav"));
         cfg.sampler_paths[5] = Some(PathBuf::from("/sfx/jingle.mp3"));
-        cfg.midi_bindings.push(SavedMidiBinding {
-            action: "Crossfader".to_string(),
-            channel: 0,
-            is_cc: true,
-            number: 8,
-        });
-        cfg.midi_bindings.push(SavedMidiBinding {
-            action: "PlayA".to_string(),
-            channel: 1,
-            is_cc: false,
-            number: 36,
-        });
 
         let text = cfg.serialize();
         let parsed = AppConfig::parse_str(&text);

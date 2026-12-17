@@ -1,6 +1,7 @@
 mod analysis;
 mod audio;
 mod config;
+mod external;
 mod library;
 mod ui;
 
