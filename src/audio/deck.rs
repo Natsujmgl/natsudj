@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::analysis::loader::TrackData;
 use crate::audio::dsp::{BipolarFilter, OnePoleSmoother, ThreeBandEq, VocalIsolator};
+use crate::audio::fx::{DeckFx, FxKind};
 use crate::audio::keylock::KeylockState;
 
 /// Number of Hot Cue slots per deck.
@@ -133,6 +134,9 @@ pub struct Deck {
     filter: BipolarFilter,
     keylock_enabled: bool,
     keylock: KeylockState,
+    fx: DeckFx,
+    brake_active: bool,
+    brake_factor: f64,
     env: OnePoleSmoother,
     output_sample_rate: f64,
     peak_meter: f32,
@@ -161,6 +165,9 @@ impl Deck {
             filter: BipolarFilter::new(fs),
             keylock_enabled: false,
             keylock: KeylockState::new(),
+            fx: DeckFx::new(fs),
+            brake_active: false,
+            brake_factor: 1.0,
             env: OnePoleSmoother::new(0.0, TRANSPORT_ENV_MS, fs),
             output_sample_rate: fs,
             peak_meter: 0.0,
@@ -180,6 +187,7 @@ impl Deck {
         self.eq.set_sample_rate(fs);
         self.vocal_iso.set_sample_rate(fs);
         self.filter.set_sample_rate(fs);
+        self.fx.set_sample_rate(fs);
         self.peak_decay = (-1.0 / (0.15 * fs)).exp() as f32;
     }
 
@@ -198,6 +206,9 @@ impl Deck {
         self.eq.reset();
         self.vocal_iso.reset();
         self.filter.reset();
+        self.fx.reset();
+        self.brake_active = false;
+        self.brake_factor = 1.0;
         self.keylock.reset(0.0);
         self.peak_meter = 0.0;
         self.hot_cues = [None; NUM_HOT_CUES];
@@ -313,6 +324,14 @@ impl Deck {
             1.0
         };
         self.auto_gain_smoother.set_target(target);
+    }
+
+    pub fn set_fx(&mut self, kind: FxKind, wet: f32) {
+        self.fx.set_params(kind, wet);
+    }
+
+    pub fn set_vinyl_brake(&mut self, active: bool) {
+        self.brake_active = active;
     }
 
     pub fn set_pfl(&mut self, enabled: bool) {
@@ -466,16 +485,31 @@ impl Deck {
     /// Produces the next stereo frame on the real-time audio thread (zero allocs/locks/drops).
     #[inline]
     pub fn next_frame(&mut self) -> (f32, f32) {
+        if self.brake_active {
+            let dec = 1.0 / (0.75 * self.output_sample_rate);
+            self.brake_factor = (self.brake_factor - dec).max(0.0);
+        } else if self.brake_factor < 1.0 {
+            let inc = 1.0 / (0.25 * self.output_sample_rate);
+            self.brake_factor = (self.brake_factor + inc).min(1.0);
+        }
+
         let env = self.env.next();
         let gain = self.gain.next() * self.auto_gain_smoother.next();
+        let live_bpm = self
+            .source
+            .as_ref()
+            .and_then(|s| s.bpm())
+            .unwrap_or(120.0) as f64
+            * (self.pitch_ratio + self.pitch_bend).max(0.5);
 
         let (raw_l, raw_r) = if let Some(src) = &self.source {
             let total = src.total_frames();
             if total == 0 {
                 (0.0, 0.0)
             } else if self.is_active() || env > 1e-5 {
-                let use_keylock =
-                    self.keylock_enabled && (self.pitch_ratio + self.pitch_bend - 1.0).abs() > 0.002;
+                let use_keylock = self.keylock_enabled
+                    && self.brake_factor >= 0.999
+                    && (self.pitch_ratio + self.pitch_bend - 1.0).abs() > 0.002;
                 let (sl, sr) = if use_keylock {
                     let base_step = src.sample_rate() as f64 / self.output_sample_rate;
                     let (kl, kr) = self
@@ -498,7 +532,7 @@ impl Deck {
                 };
 
                 if self.is_active() {
-                    let step = self.step_per_output_frame();
+                    let step = self.step_per_output_frame() * self.brake_factor;
                     let next_pos = self.position + step;
                     let max_pos = (total.saturating_sub(1)) as f64;
                     if self.loop_state.active && next_pos >= self.loop_state.end_frame {
@@ -529,8 +563,9 @@ impl Deck {
         let (eq_l, eq_r) = self.eq.process_stereo(raw_l, raw_r);
         let (iso_l, iso_r) = self.vocal_iso.process_stereo(eq_l, eq_r);
         let (flt_l, flt_r) = self.filter.process_stereo(iso_l, iso_r);
-        let out_l = flt_l * gain;
-        let out_r = flt_r * gain;
+        let (fx_l, fx_r) = self.fx.process_stereo(flt_l, flt_r, live_bpm);
+        let out_l = fx_l * gain;
+        let out_r = fx_r * gain;
 
         let level = out_l.abs().max(out_r.abs());
         if level > self.peak_meter {
@@ -705,5 +740,35 @@ mod tests {
 
         deck.exit_loop();
         assert!(!deck.loop_state().active);
+    }
+
+    #[test]
+    fn test_vinyl_brake_slows_playback() {
+        let mut deck = Deck::new(48_000.0);
+        deck.load_track(dummy_track(48_000, 120_000));
+        deck.toggle_play();
+        deck.set_vinyl_brake(true);
+
+        let pos_before = deck.position();
+        for _ in 0..48_000 {
+            deck.next_frame();
+        }
+        let pos_after_stop = deck.position();
+        // Should have slowed to a halt (~18,000 frames over 0.75 s ramp rather than 48,000).
+        assert!(pos_after_stop - pos_before < 25_000.0);
+
+        for _ in 0..2048 {
+            deck.next_frame();
+        }
+        assert!(
+            (deck.position() - pos_after_stop).abs() < 1e-6,
+            "deck should remain stopped at end of brake ramp"
+        );
+
+        deck.set_vinyl_brake(false);
+        for _ in 0..16_000 {
+            deck.next_frame();
+        }
+        assert!(deck.position() > pos_after_stop + 5_000.0);
     }
 }
