@@ -7,15 +7,22 @@ use cpal::{SampleFormat, Stream};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::analysis::loader::TrackData;
-use crate::audio::deck::{Deck, DeckId, LoopState, NUM_HOT_CUES};
+use crate::analysis::stream::StreamingTrack;
+use crate::audio::deck::{AudioSource, Deck, DeckId, LoopState, NUM_HOT_CUES};
 use crate::audio::dsp::OnePoleSmoother;
 use crate::audio::sampler::Sampler;
 
 const CMD_QUEUE_CAPACITY: usize = 256;
-const TRASH_QUEUE_CAPACITY: usize = 32;
+const TRASH_QUEUE_CAPACITY: usize = 64;
 const CROSSFADER_SMOOTH_MS: f64 = 6.0;
 const MASTER_SMOOTH_MS: f64 = 6.0;
 const CUE_MIX_SMOOTH_MS: f64 = 6.0;
+
+/// Items retired from the real-time audio thread to be dropped safely on the UI thread.
+pub enum TrashItem {
+    Source(AudioSource),
+    Buffer(Arc<[i16]>),
+}
 
 /// Output routing mode (supports headphone pre-cueing on single stereo output via splitter).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +36,10 @@ pub enum AudioCommand {
     LoadTrack {
         deck: DeckId,
         track: Arc<TrackData>,
+    },
+    LoadStream {
+        deck: DeckId,
+        stream: Box<StreamingTrack>,
     },
     TogglePlay(DeckId),
     Seek {
@@ -332,7 +343,7 @@ struct RtMixerState {
     master_peak: f32,
     peak_decay: f32,
     cmd_rx: Consumer<AudioCommand>,
-    trash_tx: Producer<Arc<TrackData>>,
+    trash_tx: Producer<TrashItem>,
     telemetry: Arc<SharedTelemetry>,
 }
 
@@ -340,7 +351,7 @@ impl RtMixerState {
     fn new(
         sample_rate: f64,
         cmd_rx: Consumer<AudioCommand>,
-        trash_tx: Producer<Arc<TrackData>>,
+        trash_tx: Producer<TrashItem>,
         telemetry: Arc<SharedTelemetry>,
     ) -> Self {
         let fs = sample_rate.max(1.0);
@@ -370,16 +381,51 @@ impl RtMixerState {
                         DeckId::A => self.deck_a.load_track(track),
                         DeckId::B => self.deck_b.load_track(track),
                     };
-                    if let Some(old_track) = old {
-                        // Send old track back to UI thread so Arc<TrackData> never drops on RT thread.
-                        let _ = self.trash_tx.push(old_track);
+                    if let Some(old_src) = old {
+                        let _ = self.trash_tx.push(TrashItem::Source(old_src));
+                    }
+                }
+                AudioCommand::LoadStream { deck, stream } => {
+                    let old = match deck {
+                        DeckId::A => self.deck_a.load_stream(stream),
+                        DeckId::B => self.deck_b.load_stream(stream),
+                    };
+                    if let Some(old_src) = old {
+                        let _ = self.trash_tx.push(TrashItem::Source(old_src));
                     }
                 }
                 AudioCommand::TogglePlay(deck) => self.deck_mut(deck).toggle_play(),
-                AudioCommand::Seek { deck, frame } => self.deck_mut(deck).seek(frame),
+                AudioCommand::Seek { deck, frame } => {
+                    let trash = &mut self.trash_tx;
+                    let target_deck = match deck {
+                        DeckId::A => &mut self.deck_a,
+                        DeckId::B => &mut self.deck_b,
+                    };
+                    target_deck.seek_rt(frame, &mut |b| {
+                        let _ = trash.push(TrashItem::Buffer(b));
+                    });
+                }
                 AudioCommand::SetCueHere(deck) => self.deck_mut(deck).set_cue_here(),
-                AudioCommand::CuePress(deck) => self.deck_mut(deck).cue_press(),
-                AudioCommand::CueRelease(deck) => self.deck_mut(deck).cue_release(),
+                AudioCommand::CuePress(deck) => {
+                    let trash = &mut self.trash_tx;
+                    let target_deck = match deck {
+                        DeckId::A => &mut self.deck_a,
+                        DeckId::B => &mut self.deck_b,
+                    };
+                    target_deck.cue_press_rt(&mut |b| {
+                        let _ = trash.push(TrashItem::Buffer(b));
+                    });
+                }
+                AudioCommand::CueRelease(deck) => {
+                    let trash = &mut self.trash_tx;
+                    let target_deck = match deck {
+                        DeckId::A => &mut self.deck_a,
+                        DeckId::B => &mut self.deck_b,
+                    };
+                    target_deck.cue_release_rt(&mut |b| {
+                        let _ = trash.push(TrashItem::Buffer(b));
+                    });
+                }
                 AudioCommand::SetPitch { deck, ratio } => self.deck_mut(deck).set_pitch(ratio),
                 AudioCommand::SetPitchBend { deck, bend } => {
                     self.deck_mut(deck).set_pitch_bend(bend);
@@ -408,7 +454,14 @@ impl RtMixerState {
                 AudioCommand::SetDeckPfl { deck, enabled } => self.deck_mut(deck).set_pfl(enabled),
                 AudioCommand::SetCueMix(mix) => self.cue_mix.set_target(mix.clamp(0.0, 1.0)),
                 AudioCommand::HotCueTrigger { deck, slot } => {
-                    self.deck_mut(deck).trigger_hot_cue(slot);
+                    let trash = &mut self.trash_tx;
+                    let target_deck = match deck {
+                        DeckId::A => &mut self.deck_a,
+                        DeckId::B => &mut self.deck_b,
+                    };
+                    target_deck.trigger_hot_cue_rt(slot, &mut |b| {
+                        let _ = trash.push(TrashItem::Buffer(b));
+                    });
                 }
                 AudioCommand::HotCueClear { deck, slot } => {
                     self.deck_mut(deck).clear_hot_cue(slot);
@@ -421,7 +474,9 @@ impl RtMixerState {
                 AudioCommand::ExitLoop(deck) => self.deck_mut(deck).exit_loop(),
                 AudioCommand::SamplerLoad { slot, track } => {
                     if let Some(old_track) = self.sampler.load_pad(slot, track) {
-                        let _ = self.trash_tx.push(old_track);
+                        let _ = self
+                            .trash_tx
+                            .push(TrashItem::Source(AudioSource::InMemory(old_track)));
                     }
                 }
                 AudioCommand::SamplerTrigger(slot) => self.sampler.trigger_pad(slot),
@@ -441,8 +496,13 @@ impl RtMixerState {
 
     #[inline]
     fn next_output_frame(&mut self) -> (f32, f32) {
-        let (la, ra) = self.deck_a.next_frame();
-        let (lb, rb) = self.deck_b.next_frame();
+        let trash = &mut self.trash_tx;
+        let (la, ra) = self.deck_a.next_frame_rt(&mut |b| {
+            let _ = trash.push(TrashItem::Buffer(b));
+        });
+        let (lb, rb) = self.deck_b.next_frame_rt(&mut |b| {
+            let _ = trash.push(TrashItem::Buffer(b));
+        });
         let (sl, sr) = self.sampler.next_frame();
 
         let xf = self.crossfader.next();
@@ -529,7 +589,7 @@ impl OutputSample for u16 {
 /// UI-facing handle to the lock-free real-time audio engine.
 pub struct AudioEngine {
     cmd_tx: Producer<AudioCommand>,
-    trash_rx: Consumer<Arc<TrackData>>,
+    trash_rx: Consumer<TrashItem>,
     telemetry: Arc<SharedTelemetry>,
     device_info: AudioDeviceInfo,
     _stream: Option<Stream>,
@@ -539,7 +599,7 @@ impl AudioEngine {
     /// Initializes the default OS audio output stream without panicking if unavailable.
     pub fn new() -> Self {
         let (cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(CMD_QUEUE_CAPACITY);
-        let (trash_tx, trash_rx) = RingBuffer::<Arc<TrackData>>::new(TRASH_QUEUE_CAPACITY);
+        let (trash_tx, trash_rx) = RingBuffer::<TrashItem>::new(TRASH_QUEUE_CAPACITY);
         let telemetry = Arc::new(SharedTelemetry::default());
 
         match Self::start_default_stream(cmd_rx, trash_tx, Arc::clone(&telemetry)) {
@@ -568,7 +628,7 @@ impl AudioEngine {
 
     fn start_default_stream(
         cmd_rx: Consumer<AudioCommand>,
-        trash_tx: Producer<Arc<TrackData>>,
+        trash_tx: Producer<TrashItem>,
         telemetry: Arc<SharedTelemetry>,
     ) -> Result<(Stream, AudioDeviceInfo), String> {
         let host = cpal::default_host();
@@ -721,7 +781,7 @@ mod tests {
         });
 
         let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(32);
-        let (trash_tx, _trash_rx) = RingBuffer::<Arc<TrackData>>::new(8);
+        let (trash_tx, _trash_rx) = RingBuffer::<TrashItem>::new(8);
         let telemetry = Arc::new(SharedTelemetry::default());
         let mut rt = RtMixerState::new(fs as f64, cmd_rx, trash_tx, telemetry);
 

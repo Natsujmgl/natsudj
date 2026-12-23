@@ -206,6 +206,13 @@ impl DjApp {
                         }
                     }
                 },
+                LoadStatus::LoadedStream { deck, stream, .. } => {
+                    let state = self.deck_state_mut(deck);
+                    state.track = None;
+                    state.loading = false;
+                    state.error = None;
+                    let _ = self.engine.send(AudioCommand::LoadStream { deck, stream });
+                }
                 LoadStatus::Error { target, message } => {
                     if let LoadTarget::Deck(deck) = target {
                         let state = self.deck_state_mut(deck);

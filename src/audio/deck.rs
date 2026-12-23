@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::analysis::loader::TrackData;
+use crate::analysis::stream::StreamingTrack;
 use crate::audio::dsp::{BipolarFilter, OnePoleSmoother, ThreeBandEq, VocalIsolator};
 use crate::audio::fx::{DeckFx, FxKind};
 use crate::audio::keylock::KeylockState;
@@ -67,9 +68,10 @@ pub enum DeckId {
     B,
 }
 
-/// Decoupled playback source abstraction (Phase 2 adds a streaming variant).
+/// Decoupled playback source abstraction (in-memory for <= 15 min, streaming for longer sets).
 pub enum AudioSource {
     InMemory(Arc<TrackData>),
+    Streaming(Box<StreamingTrack>),
 }
 
 impl AudioSource {
@@ -77,6 +79,7 @@ impl AudioSource {
     fn sample_rate(&self) -> u32 {
         match self {
             Self::InMemory(track) => track.sample_rate,
+            Self::Streaming(stream) => stream.sample_rate(),
         }
     }
 
@@ -84,6 +87,7 @@ impl AudioSource {
     fn total_frames(&self) -> usize {
         match self {
             Self::InMemory(track) => track.total_frames,
+            Self::Streaming(stream) => stream.total_frames(),
         }
     }
 
@@ -91,6 +95,7 @@ impl AudioSource {
     fn bpm(&self) -> Option<f32> {
         match self {
             Self::InMemory(track) => track.bpm,
+            Self::Streaming(_) => None,
         }
     }
 
@@ -98,6 +103,21 @@ impl AudioSource {
     fn auto_gain(&self) -> f32 {
         match self {
             Self::InMemory(track) => track.auto_gain,
+            Self::Streaming(_) => 1.0,
+        }
+    }
+
+    #[inline]
+    fn prepare_buffers(&mut self, pos_frame: f64, drop_chunk: &mut impl FnMut(Arc<[i16]>)) {
+        if let Self::Streaming(stream) = self {
+            stream.prepare_buffers(pos_frame, drop_chunk);
+        }
+    }
+
+    #[inline]
+    fn request_seek(&mut self, frame: usize, drop_chunk: &mut impl FnMut(Arc<[i16]>)) {
+        if let Self::Streaming(stream) = self {
+            stream.request_seek(frame, drop_chunk);
         }
     }
 
@@ -113,6 +133,7 @@ impl AudioSource {
                 let r = track.samples[base + 1] as f32 * (1.0 / 32768.0);
                 (l, r)
             }
+            Self::Streaming(stream) => stream.frame_stereo(idx),
         }
     }
 }
@@ -191,18 +212,29 @@ impl Deck {
         self.peak_decay = (-1.0 / (0.15 * fs)).exp() as f32;
     }
 
-    /// Replaces the current track and returns the old `Arc<TrackData>` for off-RT disposal.
-    pub fn load_track(&mut self, track: Arc<TrackData>) -> Option<Arc<TrackData>> {
-        let old = self.source.take().map(|AudioSource::InMemory(prev)| prev);
+    /// Replaces the current source with an in-memory track, returning the old source for off-RT disposal.
+    pub fn load_track(&mut self, track: Arc<TrackData>) -> Option<AudioSource> {
         let ag = track.auto_gain;
-        self.source = Some(AudioSource::InMemory(track));
+        let old = self.source.replace(AudioSource::InMemory(track));
+        self.reset_after_load(ag);
+        old
+    }
+
+    /// Replaces the current source with a streaming track, returning the old source for off-RT disposal.
+    pub fn load_stream(&mut self, stream: Box<StreamingTrack>) -> Option<AudioSource> {
+        let old = self.source.replace(AudioSource::Streaming(stream));
+        self.reset_after_load(1.0);
+        old
+    }
+
+    fn reset_after_load(&mut self, auto_gain: f32) {
         self.position = 0.0;
         self.cue_point = 0.0;
         self.playing = false;
         self.cue_previewing = false;
         self.env.snap(0.0);
         self.auto_gain_smoother
-            .snap(if self.auto_gain_enabled { ag } else { 1.0 });
+            .snap(if self.auto_gain_enabled { auto_gain } else { 1.0 });
         self.eq.reset();
         self.vocal_iso.reset();
         self.filter.reset();
@@ -213,7 +245,6 @@ impl Deck {
         self.peak_meter = 0.0;
         self.hot_cues = [None; NUM_HOT_CUES];
         self.loop_state = LoopState::default();
-        old
     }
 
     pub fn toggle_play(&mut self) {
@@ -235,14 +266,23 @@ impl Deck {
         self.sync_env_target();
     }
 
-    pub fn seek(&mut self, frame: f64) {
+    pub fn seek_rt(&mut self, frame: f64, drop_chunk: &mut impl FnMut(Arc<[i16]>)) {
         let max_frame = self
             .source
             .as_ref()
             .map(|s| s.total_frames().saturating_sub(1) as f64)
             .unwrap_or(0.0);
-        self.position = frame.clamp(0.0, max_frame);
+        let target = frame.clamp(0.0, max_frame);
+        self.position = target;
+        if let Some(src) = &mut self.source {
+            src.request_seek(target as usize, drop_chunk);
+        }
         self.keylock.reset(self.position);
+    }
+
+    #[cfg(test)]
+    pub fn seek(&mut self, frame: f64) {
+        self.seek_rt(frame, &mut |_| {});
     }
 
     pub fn set_cue_here(&mut self) {
@@ -252,7 +292,7 @@ impl Deck {
     }
 
     /// Pioneer / VirtualDJ CUE press transition.
-    pub fn cue_press(&mut self) {
+    pub fn cue_press_rt(&mut self, drop_chunk: &mut impl FnMut(Arc<[i16]>)) {
         if self.source.is_none() {
             return;
         }
@@ -260,6 +300,9 @@ impl Deck {
             self.playing = false;
             self.cue_previewing = false;
             self.position = self.cue_point;
+            if let Some(src) = &mut self.source {
+                src.request_seek(self.position as usize, drop_chunk);
+            }
             self.keylock.reset(self.position);
         } else if (self.position - self.cue_point).abs() > CUE_THRESHOLD_FRAMES {
             self.cue_point = self.position;
@@ -271,16 +314,29 @@ impl Deck {
         self.sync_env_target();
     }
 
+    #[cfg(test)]
+    pub fn cue_press(&mut self) {
+        self.cue_press_rt(&mut |_| {});
+    }
+
     /// Pioneer / VirtualDJ CUE release transition.
-    pub fn cue_release(&mut self) {
+    pub fn cue_release_rt(&mut self, drop_chunk: &mut impl FnMut(Arc<[i16]>)) {
         if self.cue_previewing {
             self.cue_previewing = false;
             if !self.playing {
                 self.position = self.cue_point;
+                if let Some(src) = &mut self.source {
+                    src.request_seek(self.position as usize, drop_chunk);
+                }
                 self.keylock.reset(self.position);
             }
             self.sync_env_target();
         }
+    }
+
+    #[cfg(test)]
+    pub fn cue_release(&mut self) {
+        self.cue_release_rt(&mut |_| {});
     }
 
     pub fn set_pitch(&mut self, ratio: f64) {
@@ -343,7 +399,7 @@ impl Deck {
         self.pfl
     }
 
-    pub fn trigger_hot_cue(&mut self, slot: usize) {
+    pub fn trigger_hot_cue_rt(&mut self, slot: usize, drop_chunk: &mut impl FnMut(Arc<[i16]>)) {
         if slot >= NUM_HOT_CUES || self.source.is_none() {
             return;
         }
@@ -351,11 +407,19 @@ impl Deck {
             self.position = frame;
             self.playing = true;
             self.cue_previewing = false;
+            if let Some(src) = &mut self.source {
+                src.request_seek(frame as usize, drop_chunk);
+            }
             self.keylock.reset(frame);
             self.sync_env_target();
         } else {
             self.hot_cues[slot] = Some(self.position);
         }
+    }
+
+    #[cfg(test)]
+    pub fn trigger_hot_cue(&mut self, slot: usize) {
+        self.trigger_hot_cue_rt(slot, &mut |_| {});
     }
 
     pub fn clear_hot_cue(&mut self, slot: usize) {
@@ -484,7 +548,7 @@ impl Deck {
 
     /// Produces the next stereo frame on the real-time audio thread (zero allocs/locks/drops).
     #[inline]
-    pub fn next_frame(&mut self) -> (f32, f32) {
+    pub fn next_frame_rt(&mut self, drop_chunk: &mut impl FnMut(Arc<[i16]>)) -> (f32, f32) {
         if self.brake_active {
             let dec = 1.0 / (0.75 * self.output_sample_rate);
             self.brake_factor = (self.brake_factor - dec).max(0.0);
@@ -502,11 +566,19 @@ impl Deck {
             .unwrap_or(120.0) as f64
             * (self.pitch_ratio + self.pitch_bend).max(0.5);
 
+        if let Some(src) = &mut self.source {
+            src.prepare_buffers(self.position, drop_chunk);
+        }
+
+        let is_active = self.is_active();
+        let step = self.step_per_output_frame() * self.brake_factor;
+        let mut reached_end = false;
+
         let (raw_l, raw_r) = if let Some(src) = &self.source {
             let total = src.total_frames();
             if total == 0 {
                 (0.0, 0.0)
-            } else if self.is_active() || env > 1e-5 {
+            } else if is_active || env > 1e-5 {
                 let use_keylock = self.keylock_enabled
                     && self.brake_factor >= 0.999
                     && (self.pitch_ratio + self.pitch_bend - 1.0).abs() > 0.002;
@@ -531,8 +603,7 @@ impl Deck {
                     )
                 };
 
-                if self.is_active() {
-                    let step = self.step_per_output_frame() * self.brake_factor;
+                if is_active {
                     let next_pos = self.position + step;
                     let max_pos = (total.saturating_sub(1)) as f64;
                     if self.loop_state.active && next_pos >= self.loop_state.end_frame {
@@ -544,7 +615,7 @@ impl Deck {
                         self.position = max_pos;
                         self.playing = false;
                         self.cue_previewing = false;
-                        self.sync_env_target();
+                        reached_end = true;
                     } else if next_pos < 0.0 {
                         self.position = 0.0;
                     } else {
@@ -559,6 +630,9 @@ impl Deck {
         } else {
             (0.0, 0.0)
         };
+        if reached_end {
+            self.sync_env_target();
+        }
 
         let (eq_l, eq_r) = self.eq.process_stereo(raw_l, raw_r);
         let (iso_l, iso_r) = self.vocal_iso.process_stereo(eq_l, eq_r);
@@ -575,6 +649,11 @@ impl Deck {
         }
 
         (out_l, out_r)
+    }
+
+    #[cfg(test)]
+    pub fn next_frame(&mut self) -> (f32, f32) {
+        self.next_frame_rt(&mut |_| {})
     }
 }
 

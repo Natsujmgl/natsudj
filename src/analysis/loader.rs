@@ -12,6 +12,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 use crate::analysis::bpm::detect_bpm;
+use crate::analysis::stream::{StreamMetadata, StreamingTrack};
 use crate::analysis::waveform::{compute_waveform, WaveformPeak, DEFAULT_WAVEFORM_BINS};
 use crate::audio::deck::DeckId;
 
@@ -66,6 +67,11 @@ pub enum LoadStatus {
         target: LoadTarget,
         track: Arc<TrackData>,
     },
+    LoadedStream {
+        deck: DeckId,
+        stream: Box<StreamingTrack>,
+        meta: StreamMetadata,
+    },
     Error {
         target: LoadTarget,
         message: String,
@@ -92,7 +98,25 @@ impl TrackLoader {
                             target,
                             track: Arc::new(track),
                         },
-                        Err(message) => LoadStatus::Error { target, message },
+                        Err(message) => {
+                            if let LoadTarget::Deck(deck) = target {
+                                if message.contains("RAM limit") {
+                                    match StreamingTrack::open(&path) {
+                                        Ok((stream, meta)) => {
+                                            LoadStatus::LoadedStream { deck, stream, meta }
+                                        }
+                                        Err(stream_err) => LoadStatus::Error {
+                                            target,
+                                            message: stream_err,
+                                        },
+                                    }
+                                } else {
+                                    LoadStatus::Error { target, message }
+                                }
+                            } else {
+                                LoadStatus::Error { target, message }
+                            }
+                        }
                     };
                     if res_tx.send(status).is_err() {
                         break;
