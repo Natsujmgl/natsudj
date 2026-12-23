@@ -740,10 +740,13 @@ impl AudioEngine {
         self.cmd_tx.push(cmd).is_ok()
     }
 
-    /// Drops any replaced `Arc<TrackData>` returned by the audio thread on the UI thread.
+    /// Drops any replaced audio sources or streaming chunk buffers on the UI thread.
     pub fn collect_garbage(&mut self) {
-        while let Ok(old_track) = self.trash_rx.pop() {
-            drop(old_track);
+        while let Ok(item) = self.trash_rx.pop() {
+            match item {
+                TrashItem::Source(src) => drop(src),
+                TrashItem::Buffer(buf) => drop(buf),
+            }
         }
     }
 

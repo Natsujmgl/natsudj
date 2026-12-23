@@ -13,8 +13,8 @@
 - [x] T16: Auto-Gain & Master Tempo / Keylock (`src/analysis/loader.rs`, `src/audio/keylock.rs`, `src/audio/deck.rs`) | Specs: S16 | Route: inline | Commit: 3362d5a
 - [x] T17: BPM-Synced Deck FX & Vinyl Brake (`src/audio/fx.rs`, `src/audio/deck.rs`) | Specs: S17 | Route: inline | Commit: 25e5a22
 - [x] T18: Long-Track Streaming > 15 min (`src/analysis/stream.rs`, `src/analysis/loader.rs`, `src/audio/deck.rs`, `src/audio/engine.rs`) | Specs: S18 | Route: inline | Commit: bf491d0
-- [x] T19: Master WAV Recording (`src/audio/recorder.rs`, `src/audio/engine.rs`) | Specs: S19 | Route: inline | Commit: pending
-- [ ] T20: UI Integration & Final Hardening (`src/ui/app.rs`) | Specs: S20 | Route: inline | Commit: pending
+- [x] T19: Master WAV Recording (`src/audio/recorder.rs`, `src/audio/engine.rs`) | Specs: S19 | Route: inline | Commit: 37cd307
+- [x] T20: UI Integration & Final Hardening (`src/ui/app.rs`) | Specs: S20 | Route: inline | Commit: pending
 
 ## Log
 - L1: "adelante con eso" (proceeding with zero-new-crate pure-Rust Pro Booth features: Master Tempo, Sync, Auto-Gain, Deck FX + Vinyl Brake, Streaming > 15 min, and Master WAV REC).

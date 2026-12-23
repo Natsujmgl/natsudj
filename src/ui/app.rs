@@ -5,8 +5,10 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, Key, Sense, Vec2};
 
 use crate::analysis::loader::{LoadStatus, LoadTarget, TrackData, TrackLoader};
+use crate::analysis::stream::StreamMetadata;
 use crate::audio::deck::{DeckId, PitchRange, NUM_HOT_CUES};
 use crate::audio::engine::{AudioCommand, AudioEngine, CrossfaderCurve, OutputRoutingMode};
+use crate::audio::fx::FxKind;
 use crate::audio::sampler::{builtin_starter_pads, NUM_SAMPLER_PADS};
 use crate::config::AppConfig;
 use crate::external::{ExternalCommand, ExternalControlServer};
@@ -20,10 +22,15 @@ const PAD_KEY_HINTS: [&str; NUM_SAMPLER_PADS] = ["Z", "X", "C", "V", "B", "N", "
 
 struct DeckUiState {
     track: Option<Arc<TrackData>>,
+    stream_meta: Option<StreamMetadata>,
     loading: bool,
     error: Option<String>,
     pitch_pct: f32,
     pitch_range: PitchRange,
+    keylock: bool,
+    fx_kind: FxKind,
+    fx_wet: f32,
+    brake_held: bool,
     gain: f32,
     eq_low: f32,
     eq_mid: f32,
@@ -45,10 +52,15 @@ impl Default for DeckUiState {
     fn default() -> Self {
         Self {
             track: None,
+            stream_meta: None,
             loading: false,
             error: None,
             pitch_pct: 0.0,
             pitch_range: PitchRange::Pct16,
+            keylock: false,
+            fx_kind: FxKind::Off,
+            fx_wet: 0.45,
+            brake_held: false,
             gain: 1.0,
             eq_low: 1.0,
             eq_mid: 1.0,
@@ -79,6 +91,8 @@ pub struct DjApp {
     master_gain: f32,
     routing_mode: OutputRoutingMode,
     cue_mix: f32,
+    auto_gain_enabled: bool,
+    rec_status_msg: Option<String>,
     sampler_labels: [String; NUM_SAMPLER_PADS],
     sampler_paths: [Option<PathBuf>; NUM_SAMPLER_PADS],
     selected_pad_slot: usize,
@@ -132,6 +146,8 @@ impl DjApp {
             master_gain: 1.0,
             routing_mode: OutputRoutingMode::StereoMaster,
             cue_mix: 0.0,
+            auto_gain_enabled: true,
+            rec_status_msg: None,
             sampler_labels,
             sampler_paths: cfg.sampler_paths,
             selected_pad_slot: 0,
@@ -195,6 +211,7 @@ impl DjApp {
                     LoadTarget::Deck(deck) => {
                         let state = self.deck_state_mut(deck);
                         state.track = Some(Arc::clone(&track));
+                        state.stream_meta = None;
                         state.loading = false;
                         state.error = None;
                         let _ = self.engine.send(AudioCommand::LoadTrack { deck, track });
@@ -206,9 +223,10 @@ impl DjApp {
                         }
                     }
                 },
-                LoadStatus::LoadedStream { deck, stream, .. } => {
+                LoadStatus::LoadedStream { deck, stream, meta } => {
                     let state = self.deck_state_mut(deck);
                     state.track = None;
+                    state.stream_meta = Some(meta);
                     state.loading = false;
                     state.error = None;
                     let _ = self.engine.send(AudioCommand::LoadStream { deck, stream });
@@ -587,6 +605,94 @@ impl DjApp {
                         .clicked()
                     {
                         self.show_external_window = !self.show_external_window;
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("AUTO-GAIN").size(10.5))
+                                .fill(if self.auto_gain_enabled {
+                                    Color32::from_rgb(45, 125, 175)
+                                } else {
+                                    Color32::from_rgb(42, 46, 56)
+                                }),
+                        )
+                        .clicked()
+                    {
+                        self.auto_gain_enabled = !self.auto_gain_enabled;
+                        let _ = self
+                            .engine
+                            .send(AudioCommand::SetAutoGain(self.auto_gain_enabled));
+                    }
+
+                    let is_rec = self.engine.is_recording();
+                    let rec_label = if is_rec {
+                        format!("REC {}", format_time(self.engine.recording_elapsed_secs()))
+                    } else {
+                        "REC".to_string()
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(rec_label)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(if is_rec {
+                                Color32::from_rgb(205, 45, 45)
+                            } else {
+                                Color32::from_rgb(80, 42, 46)
+                            }),
+                        )
+                        .on_hover_text("Record Master output to 16-bit Stereo WAV")
+                        .clicked()
+                    {
+                        if is_rec {
+                            match self.engine.stop_recording() {
+                                Ok(summary) => {
+                                    let fname = summary
+                                        .path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("set.wav");
+                                    if summary.dropped_samples > 0 {
+                                        self.rec_status_msg = Some(format!(
+                                            "Grabado: {} ({}, {} drops)",
+                                            fname,
+                                            format_time(summary.duration_secs),
+                                            summary.dropped_samples
+                                        ));
+                                    } else {
+                                        self.rec_status_msg = Some(format!(
+                                            "Grabado: {} ({})",
+                                            fname,
+                                            format_time(summary.duration_secs)
+                                        ));
+                                    }
+                                }
+                                Err(err) => {
+                                    self.rec_status_msg = Some(format!("Error REC: {err}"));
+                                }
+                            }
+                        } else if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("WAV Audio", &["wav"])
+                            .set_file_name("RustDJ_Set.wav")
+                            .save_file()
+                        {
+                            if let Err(err) = self.engine.start_recording(path) {
+                                self.rec_status_msg = Some(format!("Error REC: {err}"));
+                            } else {
+                                self.rec_status_msg = None;
+                            }
+                        }
+                    }
+
+                    if let Some(msg) = &self.rec_status_msg {
+                        ui.label(
+                            egui::RichText::new(msg)
+                                .size(10.5)
+                                .color(Color32::from_rgb(160, 220, 175)),
+                        );
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -973,7 +1079,22 @@ impl DjApp {
 
         let mut picked_file: Option<PathBuf> = None;
 
-        let (elapsed, remaining, end_warning) = {
+        let other_live_bpm = match deck {
+            DeckId::A => self
+                .deck_b
+                .track
+                .as_ref()
+                .and_then(|t| t.bpm)
+                .map(|b| b * (1.0 + self.deck_b.pitch_pct / 100.0)),
+            DeckId::B => self
+                .deck_a
+                .track
+                .as_ref()
+                .and_then(|t| t.bpm)
+                .map(|b| b * (1.0 + self.deck_a.pitch_pct / 100.0)),
+        };
+
+        let (elapsed, remaining, end_warning, active_sr, active_total_frames) = {
             let state = match deck {
                 DeckId::A => &self.deck_a,
                 DeckId::B => &self.deck_b,
@@ -982,9 +1103,26 @@ impl DjApp {
                 let sr = track.sample_rate as f64;
                 let el = pos_frame / sr;
                 let rem = (track.duration_secs - el).max(0.0);
-                (el, rem, is_active && rem < 30.0 && rem > 0.0)
+                (
+                    el,
+                    rem,
+                    is_active && rem < 30.0 && rem > 0.0,
+                    Some(sr),
+                    track.total_frames,
+                )
+            } else if let Some(meta) = &state.stream_meta {
+                let sr = meta.sample_rate as f64;
+                let el = pos_frame / sr;
+                let rem = (meta.duration_secs - el).max(0.0);
+                (
+                    el,
+                    rem,
+                    is_active && rem < 30.0 && rem > 0.0,
+                    Some(sr),
+                    meta.total_frames,
+                )
             } else {
-                (0.0, 0.0, false)
+                (0.0, 0.0, false, None, 0)
             }
         };
 
@@ -1028,6 +1166,22 @@ impl DjApp {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&track.title)
+                                    .strong()
+                                    .size(13.0)
+                                    .color(Color32::WHITE),
+                            )
+                            .truncate(),
+                        );
+                    } else if let Some(meta) = &state.stream_meta {
+                        ui.label(
+                            egui::RichText::new("STREAM")
+                                .strong()
+                                .size(10.0)
+                                .color(Color32::from_rgb(70, 225, 245)),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&meta.title)
                                     .strong()
                                     .size(13.0)
                                     .color(Color32::WHITE),
@@ -1124,10 +1278,9 @@ impl DjApp {
                 // Jog wheel + Transport controls + Vertical Pitch fader
                 ui.horizontal(|ui| {
                     if let Some(delta_secs) = jog_wheel(ui, elapsed, is_active, color, 68.0) {
-                        if let Some(track) = &state.track {
-                            let max_frame = track.total_frames.saturating_sub(1) as f64;
-                            let target = (pos_frame + delta_secs * track.sample_rate as f64)
-                                .clamp(0.0, max_frame);
+                        if let Some(sr) = active_sr {
+                            let max_frame = active_total_frames.saturating_sub(1) as f64;
+                            let target = (pos_frame + delta_secs * sr).clamp(0.0, max_frame);
                             let _ = self.engine.send(AudioCommand::Seek {
                                 deck,
                                 frame: target,
@@ -1254,6 +1407,67 @@ impl DjApp {
                                     .engine
                                     .send(AudioCommand::SetPitch { deck, ratio });
                             }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("MT").size(10.5).strong(),
+                                    )
+                                    .fill(if state.keylock {
+                                        Color32::from_rgb(45, 145, 185)
+                                    } else {
+                                        Color32::from_rgb(42, 46, 56)
+                                    })
+                                    .min_size(Vec2::new(30.0, 24.0)),
+                                )
+                                .on_hover_text("Master Tempo (Keylock) — preserve vocal pitch")
+                                .clicked()
+                            {
+                                state.keylock = !state.keylock;
+                                let _ = self.engine.send(AudioCommand::SetKeylock {
+                                    deck,
+                                    enabled: state.keylock,
+                                });
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("SYNC").size(10.0).strong(),
+                                    )
+                                    .fill(Color32::from_rgb(52, 62, 82))
+                                    .min_size(Vec2::new(40.0, 24.0)),
+                                )
+                                .on_hover_text("Match BPM with opposite deck (octave-aware)")
+                                .clicked()
+                            {
+                                if let (Some(my_bpm), Some(target_bpm)) = (
+                                    state.track.as_ref().and_then(|t| t.bpm),
+                                    other_live_bpm,
+                                ) {
+                                    let mut ratio = target_bpm / my_bpm.max(1.0);
+                                    if ratio > 1.35 {
+                                        ratio *= 0.5;
+                                    } else if ratio < 0.72 {
+                                        ratio *= 2.0;
+                                    }
+                                    let needed_pct = (ratio - 1.0) * 100.0;
+                                    if needed_pct.abs() > 16.0 {
+                                        state.pitch_range = PitchRange::Pct50;
+                                    } else if needed_pct.abs() > 8.0
+                                        && state.pitch_range == PitchRange::Pct8
+                                    {
+                                        state.pitch_range = PitchRange::Pct16;
+                                    }
+                                    let max_p = state.pitch_range.max_pct();
+                                    state.pitch_pct = needed_pct.clamp(-max_p, max_p);
+                                    let clamped_ratio = 1.0 + (state.pitch_pct as f64 / 100.0);
+                                    let _ = self.engine.send(AudioCommand::SetPitch {
+                                        deck,
+                                        ratio: clamped_ratio,
+                                    });
+                                }
+                            }
                         });
                     });
 
@@ -1362,6 +1576,74 @@ impl DjApp {
                         .clicked()
                     {
                         let _ = self.engine.send(AudioCommand::ExitLoop(deck));
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // BPM-synced Deck FX + momentary Vinyl Brake
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("FX").size(10.0).color(Color32::GRAY));
+                    let mut fx_changed = false;
+                    for (lbl, kind) in [
+                        ("OFF", FxKind::Off),
+                        ("ECHO", FxKind::Echo),
+                        ("FLG", FxKind::Flanger),
+                        ("REV", FxKind::Reverb),
+                    ] {
+                        let active = state.fx_kind == kind;
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new(lbl).size(10.0).strong())
+                                    .fill(if active && kind != FxKind::Off {
+                                        color.gamma_multiply(0.85)
+                                    } else {
+                                        Color32::from_rgb(38, 42, 52)
+                                    })
+                                    .min_size(Vec2::new(34.0, 20.0)),
+                            )
+                            .clicked()
+                        {
+                            state.fx_kind = kind;
+                            fx_changed = true;
+                        }
+                    }
+
+                    let wet_resp = ui.add(
+                        egui::Slider::new(&mut state.fx_wet, 0.0..=1.0).show_value(false),
+                    );
+                    if wet_resp.double_clicked() {
+                        state.fx_wet = 0.0;
+                        fx_changed = true;
+                    } else if wet_resp.changed() {
+                        fx_changed = true;
+                    }
+
+                    if fx_changed {
+                        let _ = self.engine.send(AudioCommand::SetFx {
+                            deck,
+                            kind: state.fx_kind,
+                            wet: state.fx_wet,
+                        });
+                    }
+
+                    let brake_resp = ui.add(
+                        egui::Button::new(egui::RichText::new("BRAKE").size(10.0).strong())
+                            .fill(if state.brake_held {
+                                Color32::from_rgb(205, 70, 55)
+                            } else {
+                                Color32::from_rgb(48, 42, 46)
+                            })
+                            .min_size(Vec2::new(46.0, 20.0))
+                            .sense(Sense::click_and_drag()),
+                    );
+                    let brake_down = brake_resp.is_pointer_button_down_on();
+                    if brake_down != state.brake_held {
+                        state.brake_held = brake_down;
+                        let _ = self.engine.send(AudioCommand::SetVinylBrake {
+                            deck,
+                            active: brake_down,
+                        });
                     }
                 });
             });
@@ -1858,11 +2140,15 @@ impl eframe::App for DjApp {
         if active_a {
             if let Some(track) = &self.deck_a.track {
                 self.library.mark_played(&track.path);
+            } else if let Some(meta) = &self.deck_a.stream_meta {
+                self.library.mark_played(&meta.path);
             }
         }
         if active_b {
             if let Some(track) = &self.deck_b.track {
                 self.library.mark_played(&track.path);
+            } else if let Some(meta) = &self.deck_b.stream_meta {
+                self.library.mark_played(&meta.path);
             }
         }
 
