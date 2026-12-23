@@ -1,3 +1,6 @@
+pub mod db;
+pub mod vdj_import;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
