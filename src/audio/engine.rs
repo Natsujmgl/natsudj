@@ -8,6 +8,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use std::path::PathBuf;
 use crate::analysis::loader::TrackData;
+use crate::analysis::stems::StemTrackData;
 use crate::analysis::stream::StreamingTrack;
 use crate::audio::deck::{AudioSource, Deck, DeckId, LoopState, NUM_HOT_CUES};
 use crate::audio::dsp::OnePoleSmoother;
@@ -43,6 +44,15 @@ pub enum AudioCommand {
     LoadStream {
         deck: DeckId,
         stream: Box<StreamingTrack>,
+    },
+    LoadStems {
+        deck: DeckId,
+        stems: Arc<StemTrackData>,
+    },
+    RestoreCues {
+        deck: DeckId,
+        cue_secs: Option<f64>,
+        hot_cues_secs: [Option<f64>; NUM_HOT_CUES],
     },
     TogglePlay(DeckId),
     Seek {
@@ -414,6 +424,20 @@ impl RtMixerState {
                         let _ = self.trash_tx.push(TrashItem::Source(old_src));
                     }
                 }
+                AudioCommand::LoadStems { deck, stems } => {
+                    let old = match deck {
+                        DeckId::A => self.deck_a.load_stems(stems),
+                        DeckId::B => self.deck_b.load_stems(stems),
+                    };
+                    if let Some(old_src) = old {
+                        let _ = self.trash_tx.push(TrashItem::Source(old_src));
+                    }
+                }
+                AudioCommand::RestoreCues {
+                    deck,
+                    cue_secs,
+                    hot_cues_secs,
+                } => self.deck_mut(deck).restore_cues_secs(cue_secs, hot_cues_secs),
                 AudioCommand::TogglePlay(deck) => self.deck_mut(deck).toggle_play(),
                 AudioCommand::Seek { deck, frame } => {
                     let trash = &mut self.trash_tx;

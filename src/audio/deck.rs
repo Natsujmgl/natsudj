@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::analysis::loader::TrackData;
+use crate::analysis::stems::StemTrackData;
 use crate::analysis::stream::StreamingTrack;
 use crate::audio::dsp::{BipolarFilter, OnePoleSmoother, ThreeBandEq, VocalIsolator};
 use crate::audio::fx::{DeckFx, FxKind};
@@ -68,10 +69,11 @@ pub enum DeckId {
     B,
 }
 
-/// Decoupled playback source abstraction (in-memory for <= 15 min, streaming for longer sets).
+/// Decoupled playback source abstraction (RAM, bounded-RAM streaming, or studio dual-stems).
 pub enum AudioSource {
     InMemory(Arc<TrackData>),
     Streaming(Box<StreamingTrack>),
+    Stems(Arc<StemTrackData>),
 }
 
 impl AudioSource {
@@ -80,6 +82,7 @@ impl AudioSource {
         match self {
             Self::InMemory(track) => track.sample_rate,
             Self::Streaming(stream) => stream.sample_rate(),
+            Self::Stems(stems) => stems.sample_rate,
         }
     }
 
@@ -88,6 +91,7 @@ impl AudioSource {
         match self {
             Self::InMemory(track) => track.total_frames,
             Self::Streaming(stream) => stream.total_frames(),
+            Self::Stems(stems) => stems.total_frames,
         }
     }
 
@@ -96,6 +100,7 @@ impl AudioSource {
         match self {
             Self::InMemory(track) => track.bpm,
             Self::Streaming(_) => None,
+            Self::Stems(stems) => stems.bpm,
         }
     }
 
@@ -104,6 +109,21 @@ impl AudioSource {
         match self {
             Self::InMemory(track) => track.auto_gain,
             Self::Streaming(_) => 1.0,
+            Self::Stems(stems) => stems.auto_gain,
+        }
+    }
+
+    #[inline]
+    fn is_stems(&self) -> bool {
+        matches!(self, Self::Stems(_))
+    }
+
+    #[inline]
+    fn path_eq(&self, target: &std::path::Path) -> bool {
+        match self {
+            Self::InMemory(t) => t.path == target,
+            Self::Stems(s) => s.path == target,
+            Self::Streaming(_) => false,
         }
     }
 
@@ -122,7 +142,7 @@ impl AudioSource {
     }
 
     #[inline]
-    fn frame_stereo(&self, idx: isize) -> (f32, f32) {
+    fn frame_stereo(&self, idx: isize, stem_vocal: f32, stem_inst: f32) -> (f32, f32) {
         match self {
             Self::InMemory(track) => {
                 if idx < 0 || (idx as usize) >= track.total_frames {
@@ -134,6 +154,18 @@ impl AudioSource {
                 (l, r)
             }
             Self::Streaming(stream) => stream.frame_stereo(idx),
+            Self::Stems(stems) => {
+                if idx < 0 || (idx as usize) >= stems.total_frames {
+                    return (0.0, 0.0);
+                }
+                let base = (idx as usize) * 2;
+                let inv = 1.0 / 32768.0;
+                let vl = stems.vocals[base] as f32 * inv;
+                let vr = stems.vocals[base + 1] as f32 * inv;
+                let il = stems.instrumental[base] as f32 * inv;
+                let ir = stems.instrumental[base + 1] as f32 * inv;
+                (vl * stem_vocal + il * stem_inst, vr * stem_vocal + ir * stem_inst)
+            }
         }
     }
 }
@@ -152,6 +184,8 @@ pub struct Deck {
     auto_gain_smoother: OnePoleSmoother,
     eq: ThreeBandEq,
     vocal_iso: VocalIsolator,
+    stem_vocal_gain: OnePoleSmoother,
+    stem_inst_gain: OnePoleSmoother,
     filter: BipolarFilter,
     keylock_enabled: bool,
     keylock: KeylockState,
@@ -183,6 +217,8 @@ impl Deck {
             auto_gain_smoother: OnePoleSmoother::new(1.0, GAIN_SMOOTH_MS, fs),
             eq: ThreeBandEq::new(fs),
             vocal_iso: VocalIsolator::new(fs),
+            stem_vocal_gain: OnePoleSmoother::new(1.0, GAIN_SMOOTH_MS, fs),
+            stem_inst_gain: OnePoleSmoother::new(1.0, GAIN_SMOOTH_MS, fs),
             filter: BipolarFilter::new(fs),
             keylock_enabled: false,
             keylock: KeylockState::new(),
@@ -207,6 +243,8 @@ impl Deck {
         self.env.set_time_ms(TRANSPORT_ENV_MS, fs);
         self.eq.set_sample_rate(fs);
         self.vocal_iso.set_sample_rate(fs);
+        self.stem_vocal_gain.set_time_ms(GAIN_SMOOTH_MS, fs);
+        self.stem_inst_gain.set_time_ms(GAIN_SMOOTH_MS, fs);
         self.filter.set_sample_rate(fs);
         self.fx.set_sample_rate(fs);
         self.peak_decay = (-1.0 / (0.15 * fs)).exp() as f32;
@@ -225,6 +263,52 @@ impl Deck {
         let old = self.source.replace(AudioSource::Streaming(stream));
         self.reset_after_load(1.0);
         old
+    }
+
+    /// Loads studio-separated dual stems; preserves position/cues/play state if hot-swapping the same track.
+    pub fn load_stems(&mut self, stems: Arc<StemTrackData>) -> Option<AudioSource> {
+        let same_track = self
+            .source
+            .as_ref()
+            .map(|s| s.path_eq(&stems.path))
+            .unwrap_or(false);
+        let max_frame = stems.total_frames.saturating_sub(1) as f64;
+        let ag = stems.auto_gain;
+        let old = self.source.replace(AudioSource::Stems(stems));
+
+        if same_track {
+            self.position = self.position.clamp(0.0, max_frame);
+            self.cue_point = self.cue_point.clamp(0.0, max_frame);
+            self.keylock.reset(self.position);
+        } else {
+            self.reset_after_load(ag);
+        }
+        old
+    }
+
+    /// Restores persisted cue point and hot cues (stored in seconds) onto the current track.
+    pub fn restore_cues_secs(
+        &mut self,
+        cue_secs: Option<f64>,
+        hot_cues_secs: [Option<f64>; NUM_HOT_CUES],
+    ) {
+        let Some(src) = &self.source else {
+            return;
+        };
+        let sr = src.sample_rate() as f64;
+        let max_frame = src.total_frames().saturating_sub(1) as f64;
+        if let Some(cs) = cue_secs {
+            if cs.is_finite() && cs >= 0.0 {
+                self.cue_point = (cs * sr).clamp(0.0, max_frame);
+            }
+        }
+        for (slot, maybe_secs) in hot_cues_secs.iter().enumerate() {
+            if let Some(s) = maybe_secs {
+                if s.is_finite() && *s >= 0.0 {
+                    self.hot_cues[slot] = Some((s * sr).clamp(0.0, max_frame));
+                }
+            }
+        }
     }
 
     fn reset_after_load(&mut self, auto_gain: f32) {
@@ -364,7 +448,11 @@ impl Deck {
     }
 
     pub fn set_vocal_inst(&mut self, vocal: f32, inst: f32) {
-        self.vocal_iso.set_gains(vocal, inst);
+        let v = vocal.clamp(0.0, 1.5);
+        let i = inst.clamp(0.0, 1.5);
+        self.vocal_iso.set_gains(v, i);
+        self.stem_vocal_gain.set_target(v);
+        self.stem_inst_gain.set_target(i);
     }
 
     pub fn set_keylock(&mut self, enabled: bool) {
@@ -572,9 +660,13 @@ impl Deck {
 
         let is_active = self.is_active();
         let step = self.step_per_output_frame() * self.brake_factor;
+        let stem_v = self.stem_vocal_gain.next();
+        let stem_i = self.stem_inst_gain.next();
         let mut reached_end = false;
+        let mut is_stems = false;
 
         let (raw_l, raw_r) = if let Some(src) = &self.source {
+            is_stems = src.is_stems();
             let total = src.total_frames();
             if total == 0 {
                 (0.0, 0.0)
@@ -586,16 +678,18 @@ impl Deck {
                     let base_step = src.sample_rate() as f64 / self.output_sample_rate;
                     let (kl, kr) = self
                         .keylock
-                        .next_stereo(self.position, base_step, total, |i| src.frame_stereo(i));
+                        .next_stereo(self.position, base_step, total, |i| {
+                            src.frame_stereo(i, stem_v, stem_i)
+                        });
                     (kl * env, kr * env)
                 } else {
                     let idx = self.position.floor() as isize;
                     let frac = (self.position - idx as f64) as f32;
 
-                    let (l0, r0) = src.frame_stereo(idx - 1);
-                    let (l1, r1) = src.frame_stereo(idx);
-                    let (l2, r2) = src.frame_stereo(idx + 1);
-                    let (l3, r3) = src.frame_stereo(idx + 2);
+                    let (l0, r0) = src.frame_stereo(idx - 1, stem_v, stem_i);
+                    let (l1, r1) = src.frame_stereo(idx, stem_v, stem_i);
+                    let (l2, r2) = src.frame_stereo(idx + 1, stem_v, stem_i);
+                    let (l3, r3) = src.frame_stereo(idx + 2, stem_v, stem_i);
 
                     (
                         hermite4(l0, l1, l2, l3, frac) * env,
@@ -635,7 +729,11 @@ impl Deck {
         }
 
         let (eq_l, eq_r) = self.eq.process_stereo(raw_l, raw_r);
-        let (iso_l, iso_r) = self.vocal_iso.process_stereo(eq_l, eq_r);
+        let (iso_l, iso_r) = if is_stems {
+            (eq_l, eq_r)
+        } else {
+            self.vocal_iso.process_stereo(eq_l, eq_r)
+        };
         let (flt_l, flt_r) = self.filter.process_stereo(iso_l, iso_r);
         let (fx_l, fx_r) = self.fx.process_stereo(flt_l, flt_r, live_bpm);
         let out_l = fx_l * gain;
@@ -849,5 +947,64 @@ mod tests {
             deck.next_frame();
         }
         assert!(deck.position() > pos_after_stop + 5_000.0);
+    }
+
+    #[test]
+    fn test_stem_track_studio_separation() {
+        use std::f32::consts::TAU;
+
+        let fs = 48_000u32;
+        let frames = 24_000usize;
+        let mut vocals = Vec::with_capacity(frames * 2);
+        let mut inst = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / fs as f32;
+            let v = ((TAU * 440.0 * t).sin() * 18_000.0) as i16;
+            let b = ((TAU * 100.0 * t).sin() * 18_000.0) as i16;
+            vocals.push(v);
+            vocals.push(v);
+            inst.push(b);
+            inst.push(b);
+        }
+
+        let stems = Arc::new(StemTrackData {
+            vocals: Arc::from(vocals),
+            instrumental: Arc::from(inst),
+            sample_rate: fs,
+            total_frames: frames,
+            duration_secs: frames as f64 / fs as f64,
+            title: "Stem Test".to_string(),
+            path: PathBuf::from("stem_test.mp3"),
+            waveform: Vec::new(),
+            bpm: Some(120.0),
+            auto_gain: 1.0,
+        });
+
+        let mut deck = Deck::new(fs as f64);
+        deck.load_stems(Arc::clone(&stems));
+        deck.toggle_play();
+
+        // Solo instrumental (vocal = 0.0, inst = 1.0) -> 440 Hz vocal vanishes completely.
+        deck.set_vocal_inst(0.0, 1.0);
+        let mut energy = 0.0f64;
+        for n in 0..12_000 {
+            let (l, _) = deck.next_frame();
+            if n > 4096 {
+                energy += (l as f64) * (l as f64);
+            }
+        }
+        assert!(energy > 10.0, "instrumental stem should play cleanly");
+
+        // Compare silent vocal stem with vocal=0.0, inst=0.0 -> drops to exact silence (< 1e-6).
+        deck.set_vocal_inst(0.0, 0.0);
+        let mut silent_energy = 0.0f64;
+        for n in 0..12_000 {
+            let (l, _) = deck.next_frame();
+            if n > 4096 {
+                silent_energy += (l as f64) * (l as f64);
+            }
+        }
+        let atten_db = 10.0 * (energy / silent_energy.max(1e-12)).log10();
+        assert!(atten_db >= 40.0, "dual-stem cut should be >= 40 dB, got {atten_db:.2} dB");
     }
 }

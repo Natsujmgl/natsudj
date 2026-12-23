@@ -10,10 +10,10 @@
 - S25 (UI & Hardening): Top bar `MIDI` & `AUTOMIX` buttons; Library `Importar VDJ` + `+Q` enqueue; Deck `STEMS IA` button (left-click cache/Demucs, right-click pick vocals+inst pair); auto-save/restore cues & BPM via SQLite; Floating `Controladora MIDI` & `Automix` windows. Static checks, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`.
 
 ## Tasks
-- [x] T21: SQLite DB & VirtualDJ `database.xml` Importer (`Cargo.toml`, `src/library/db.rs`, `src/library/vdj_import.rs`, `src/library/mod.rs`) | Specs: S21 | Route: inline | Commit: pending
-- [ ] T22: Automix Engine (`src/library/automix.rs`, `src/library/mod.rs`) | Specs: S22 | Route: inline | Commit: pending
-- [ ] T23: USB MIDI Controller Engine (`src/midi/mod.rs`, `src/main.rs`) | Specs: S23 | Route: inline | Commit: pending
-- [ ] T24: Real Dual-Stem Playback & AI Stem Worker (`src/analysis/stems.rs`, `src/analysis/mod.rs`, `src/audio/deck.rs`, `src/audio/engine.rs`) | Specs: S24 | Route: inline | Commit: pending
+- [x] T21: SQLite DB & VirtualDJ `database.xml` Importer (`Cargo.toml`, `src/library/db.rs`, `src/library/vdj_import.rs`, `src/library/mod.rs`) | Specs: S21 | Route: inline | Commit: 51c59db
+- [x] T22: Automix Engine (`src/library/automix.rs`, `src/library/mod.rs`) | Specs: S22 | Route: inline | Commit: b70abb5
+- [x] T23: USB MIDI Controller Engine (`src/midi/mod.rs`, `src/main.rs`) | Specs: S23 | Route: inline | Commit: e601e19
+- [x] T24: Real Dual-Stem Playback & AI Stem Worker (`src/analysis/stems.rs`, `src/analysis/mod.rs`, `src/audio/deck.rs`, `src/audio/engine.rs`) | Specs: S24 | Route: inline | Commit: pending
 - [ ] T25: Full UI Integration & Hardening (`src/ui/app.rs`, `src/main.rs`) | Specs: S25 | Route: inline | Commit: pending
 
 ## Log
