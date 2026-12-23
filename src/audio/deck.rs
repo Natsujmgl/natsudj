@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::analysis::loader::TrackData;
 use crate::audio::dsp::{BipolarFilter, OnePoleSmoother, ThreeBandEq, VocalIsolator};
+use crate::audio::keylock::KeylockState;
 
 /// Number of Hot Cue slots per deck.
 pub const NUM_HOT_CUES: usize = 8;
@@ -93,6 +94,13 @@ impl AudioSource {
     }
 
     #[inline]
+    fn auto_gain(&self) -> f32 {
+        match self {
+            Self::InMemory(track) => track.auto_gain,
+        }
+    }
+
+    #[inline]
     fn frame_stereo(&self, idx: isize) -> (f32, f32) {
         match self {
             Self::InMemory(track) => {
@@ -118,9 +126,13 @@ pub struct Deck {
     pitch_ratio: f64,
     pitch_bend: f64,
     gain: OnePoleSmoother,
+    auto_gain_enabled: bool,
+    auto_gain_smoother: OnePoleSmoother,
     eq: ThreeBandEq,
     vocal_iso: VocalIsolator,
     filter: BipolarFilter,
+    keylock_enabled: bool,
+    keylock: KeylockState,
     env: OnePoleSmoother,
     output_sample_rate: f64,
     peak_meter: f32,
@@ -142,9 +154,13 @@ impl Deck {
             pitch_ratio: 1.0,
             pitch_bend: 0.0,
             gain: OnePoleSmoother::new(1.0, GAIN_SMOOTH_MS, fs),
+            auto_gain_enabled: true,
+            auto_gain_smoother: OnePoleSmoother::new(1.0, GAIN_SMOOTH_MS, fs),
             eq: ThreeBandEq::new(fs),
             vocal_iso: VocalIsolator::new(fs),
             filter: BipolarFilter::new(fs),
+            keylock_enabled: false,
+            keylock: KeylockState::new(),
             env: OnePoleSmoother::new(0.0, TRANSPORT_ENV_MS, fs),
             output_sample_rate: fs,
             peak_meter: 0.0,
@@ -159,6 +175,7 @@ impl Deck {
         let fs = sample_rate.max(1.0);
         self.output_sample_rate = fs;
         self.gain.set_time_ms(GAIN_SMOOTH_MS, fs);
+        self.auto_gain_smoother.set_time_ms(GAIN_SMOOTH_MS, fs);
         self.env.set_time_ms(TRANSPORT_ENV_MS, fs);
         self.eq.set_sample_rate(fs);
         self.vocal_iso.set_sample_rate(fs);
@@ -169,15 +186,19 @@ impl Deck {
     /// Replaces the current track and returns the old `Arc<TrackData>` for off-RT disposal.
     pub fn load_track(&mut self, track: Arc<TrackData>) -> Option<Arc<TrackData>> {
         let old = self.source.take().map(|AudioSource::InMemory(prev)| prev);
+        let ag = track.auto_gain;
         self.source = Some(AudioSource::InMemory(track));
         self.position = 0.0;
         self.cue_point = 0.0;
         self.playing = false;
         self.cue_previewing = false;
         self.env.snap(0.0);
+        self.auto_gain_smoother
+            .snap(if self.auto_gain_enabled { ag } else { 1.0 });
         self.eq.reset();
         self.vocal_iso.reset();
         self.filter.reset();
+        self.keylock.reset(0.0);
         self.peak_meter = 0.0;
         self.hot_cues = [None; NUM_HOT_CUES];
         self.loop_state = LoopState::default();
@@ -210,6 +231,7 @@ impl Deck {
             .map(|s| s.total_frames().saturating_sub(1) as f64)
             .unwrap_or(0.0);
         self.position = frame.clamp(0.0, max_frame);
+        self.keylock.reset(self.position);
     }
 
     pub fn set_cue_here(&mut self) {
@@ -227,11 +249,13 @@ impl Deck {
             self.playing = false;
             self.cue_previewing = false;
             self.position = self.cue_point;
+            self.keylock.reset(self.position);
         } else if (self.position - self.cue_point).abs() > CUE_THRESHOLD_FRAMES {
             self.cue_point = self.position;
         } else {
             self.position = self.cue_point;
             self.cue_previewing = true;
+            self.keylock.reset(self.position);
         }
         self.sync_env_target();
     }
@@ -242,6 +266,7 @@ impl Deck {
             self.cue_previewing = false;
             if !self.playing {
                 self.position = self.cue_point;
+                self.keylock.reset(self.position);
             }
             self.sync_env_target();
         }
@@ -275,6 +300,21 @@ impl Deck {
         self.vocal_iso.set_gains(vocal, inst);
     }
 
+    pub fn set_keylock(&mut self, enabled: bool) {
+        self.keylock_enabled = enabled;
+        self.keylock.reset(self.position);
+    }
+
+    pub fn set_auto_gain(&mut self, enabled: bool) {
+        self.auto_gain_enabled = enabled;
+        let target = if enabled {
+            self.source.as_ref().map(|s| s.auto_gain()).unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        self.auto_gain_smoother.set_target(target);
+    }
+
     pub fn set_pfl(&mut self, enabled: bool) {
         self.pfl = enabled;
     }
@@ -292,6 +332,7 @@ impl Deck {
             self.position = frame;
             self.playing = true;
             self.cue_previewing = false;
+            self.keylock.reset(frame);
             self.sync_env_target();
         } else {
             self.hot_cues[slot] = Some(self.position);
@@ -426,23 +467,35 @@ impl Deck {
     #[inline]
     pub fn next_frame(&mut self) -> (f32, f32) {
         let env = self.env.next();
-        let gain = self.gain.next();
+        let gain = self.gain.next() * self.auto_gain_smoother.next();
 
         let (raw_l, raw_r) = if let Some(src) = &self.source {
             let total = src.total_frames();
             if total == 0 {
                 (0.0, 0.0)
             } else if self.is_active() || env > 1e-5 {
-                let idx = self.position.floor() as isize;
-                let frac = (self.position - idx as f64) as f32;
+                let use_keylock =
+                    self.keylock_enabled && (self.pitch_ratio + self.pitch_bend - 1.0).abs() > 0.002;
+                let (sl, sr) = if use_keylock {
+                    let base_step = src.sample_rate() as f64 / self.output_sample_rate;
+                    let (kl, kr) = self
+                        .keylock
+                        .next_stereo(self.position, base_step, total, |i| src.frame_stereo(i));
+                    (kl * env, kr * env)
+                } else {
+                    let idx = self.position.floor() as isize;
+                    let frac = (self.position - idx as f64) as f32;
 
-                let (l0, r0) = src.frame_stereo(idx - 1);
-                let (l1, r1) = src.frame_stereo(idx);
-                let (l2, r2) = src.frame_stereo(idx + 1);
-                let (l3, r3) = src.frame_stereo(idx + 2);
+                    let (l0, r0) = src.frame_stereo(idx - 1);
+                    let (l1, r1) = src.frame_stereo(idx);
+                    let (l2, r2) = src.frame_stereo(idx + 1);
+                    let (l3, r3) = src.frame_stereo(idx + 2);
 
-                let sl = hermite4(l0, l1, l2, l3, frac) * env;
-                let sr = hermite4(r0, r1, r2, r3, frac) * env;
+                    (
+                        hermite4(l0, l1, l2, l3, frac) * env,
+                        hermite4(r0, r1, r2, r3, frac) * env,
+                    )
+                };
 
                 if self.is_active() {
                     let step = self.step_per_output_frame();
@@ -452,6 +505,7 @@ impl Deck {
                         let loop_len = (self.loop_state.end_frame - self.loop_state.start_frame).max(1.0);
                         let overshoot = (next_pos - self.loop_state.end_frame) % loop_len;
                         self.position = self.loop_state.start_frame + overshoot;
+                        self.keylock.reset(self.position);
                     } else if next_pos >= max_pos {
                         self.position = max_pos;
                         self.playing = false;
@@ -520,6 +574,7 @@ mod tests {
             path: PathBuf::from("test.wav"),
             waveform: Vec::new(),
             bpm: Some(120.0),
+            auto_gain: 1.0,
         })
     }
 

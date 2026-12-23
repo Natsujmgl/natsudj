@@ -717,6 +717,7 @@ mod tests {
             path: PathBuf::new(),
             waveform: Vec::new(),
             bpm: Some(120.0),
+            auto_gain: 1.0,
         });
 
         let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(32);

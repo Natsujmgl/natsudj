@@ -141,6 +141,7 @@ fn synth_pad_track(title: &str, secs: f64, mut gen: impl FnMut(f32) -> f32) -> A
         path: PathBuf::new(),
         waveform: Vec::new(),
         bpm: None,
+        auto_gain: 1.0,
     })
 }
 

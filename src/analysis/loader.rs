@@ -30,6 +30,27 @@ pub struct TrackData {
     pub path: PathBuf,
     pub waveform: Vec<WaveformPeak>,
     pub bpm: Option<f32>,
+    pub auto_gain: f32,
+}
+
+/// Computes an RMS-based auto-gain factor targeting ~`-14 dBFS` (`0.20` RMS).
+/// Returns `1.0` for silence; clamped to `0.35..=2.5` to prevent extreme boosts/cuts.
+pub fn compute_auto_gain(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 1.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let x = s as f64 * (1.0 / 32768.0);
+            x * x
+        })
+        .sum();
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    if rms < 1e-4 {
+        return 1.0;
+    }
+    (0.20 / rms).clamp(0.35, 2.5) as f32
 }
 
 /// Destination for asynchronous audio decoding.
@@ -245,6 +266,7 @@ pub fn decode_track(path: &Path) -> Result<TrackData, String> {
     let duration_secs = total_frames as f64 / sample_rate as f64;
     let waveform = compute_waveform(&pcm, sample_rate, DEFAULT_WAVEFORM_BINS);
     let bpm = detect_bpm(&pcm, sample_rate);
+    let auto_gain = compute_auto_gain(&pcm);
     let title = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -261,5 +283,6 @@ pub fn decode_track(path: &Path) -> Result<TrackData, String> {
         path: path.to_path_buf(),
         waveform,
         bpm,
+        auto_gain,
     })
 }
