@@ -3,6 +3,7 @@ mod audio;
 mod config;
 mod external;
 mod library;
+mod midi;
 mod ui;
 
 use eframe::egui;
