@@ -6,10 +6,13 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use std::path::PathBuf;
 use crate::analysis::loader::TrackData;
 use crate::analysis::stream::StreamingTrack;
 use crate::audio::deck::{AudioSource, Deck, DeckId, LoopState, NUM_HOT_CUES};
 use crate::audio::dsp::OnePoleSmoother;
+use crate::audio::fx::FxKind;
+use crate::audio::recorder::{MasterRecorder, RecorderTap, RecordingSummary};
 use crate::audio::sampler::Sampler;
 
 const CMD_QUEUE_CAPACITY: usize = 256;
@@ -81,6 +84,20 @@ pub enum AudioCommand {
         deck: DeckId,
         vocal: f32,
         inst: f32,
+    },
+    SetKeylock {
+        deck: DeckId,
+        enabled: bool,
+    },
+    SetAutoGain(bool),
+    SetFx {
+        deck: DeckId,
+        kind: FxKind,
+        wet: f32,
+    },
+    SetVinylBrake {
+        deck: DeckId,
+        active: bool,
     },
     SetCrossfader(f32),
     SetCrossfaderCurve(CrossfaderCurve),
@@ -344,6 +361,7 @@ struct RtMixerState {
     peak_decay: f32,
     cmd_rx: Consumer<AudioCommand>,
     trash_tx: Producer<TrashItem>,
+    rec_tap: RecorderTap,
     telemetry: Arc<SharedTelemetry>,
 }
 
@@ -352,6 +370,7 @@ impl RtMixerState {
         sample_rate: f64,
         cmd_rx: Consumer<AudioCommand>,
         trash_tx: Producer<TrashItem>,
+        rec_tap: RecorderTap,
         telemetry: Arc<SharedTelemetry>,
     ) -> Self {
         let fs = sample_rate.max(1.0);
@@ -368,6 +387,7 @@ impl RtMixerState {
             peak_decay: (-1.0 / (0.15 * fs)).exp() as f32,
             cmd_rx,
             trash_tx,
+            rec_tap,
             telemetry,
         }
     }
@@ -447,6 +467,19 @@ impl RtMixerState {
                 AudioCommand::SetVocalInst { deck, vocal, inst } => {
                     self.deck_mut(deck).set_vocal_inst(vocal, inst);
                 }
+                AudioCommand::SetKeylock { deck, enabled } => {
+                    self.deck_mut(deck).set_keylock(enabled);
+                }
+                AudioCommand::SetAutoGain(enabled) => {
+                    self.deck_a.set_auto_gain(enabled);
+                    self.deck_b.set_auto_gain(enabled);
+                }
+                AudioCommand::SetFx { deck, kind, wet } => {
+                    self.deck_mut(deck).set_fx(kind, wet);
+                }
+                AudioCommand::SetVinylBrake { deck, active } => {
+                    self.deck_mut(deck).set_vinyl_brake(active);
+                }
                 AudioCommand::SetCrossfader(x) => self.crossfader.set_target(x.clamp(-1.0, 1.0)),
                 AudioCommand::SetCrossfaderCurve(curve) => self.crossfader_curve = curve,
                 AudioCommand::SetMasterGain(g) => self.master_gain.set_target(g.clamp(0.0, 1.5)),
@@ -511,6 +544,7 @@ impl RtMixerState {
 
         let master_l = ((la * ga + lb * gb + sl) * mg).tanh();
         let master_r = ((ra * ga + rb * gb + sr) * mg).tanh();
+        self.rec_tap.push_stereo(master_l, master_r);
 
         let level = master_l.abs().max(master_r.abs());
         if level > self.master_peak {
@@ -590,6 +624,7 @@ impl OutputSample for u16 {
 pub struct AudioEngine {
     cmd_tx: Producer<AudioCommand>,
     trash_rx: Consumer<TrashItem>,
+    recorder: MasterRecorder,
     telemetry: Arc<SharedTelemetry>,
     device_info: AudioDeviceInfo,
     _stream: Option<Stream>,
@@ -600,19 +635,25 @@ impl AudioEngine {
     pub fn new() -> Self {
         let (cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(CMD_QUEUE_CAPACITY);
         let (trash_tx, trash_rx) = RingBuffer::<TrashItem>::new(TRASH_QUEUE_CAPACITY);
+        let (rec_tap, mut recorder) = MasterRecorder::new_pair(48_000);
         let telemetry = Arc::new(SharedTelemetry::default());
 
-        match Self::start_default_stream(cmd_rx, trash_tx, Arc::clone(&telemetry)) {
-            Ok((stream, device_info)) => Self {
-                cmd_tx,
-                trash_rx,
-                telemetry,
-                device_info,
-                _stream: Some(stream),
-            },
+        match Self::start_default_stream(cmd_rx, trash_tx, rec_tap, Arc::clone(&telemetry)) {
+            Ok((stream, device_info)) => {
+                recorder.set_sample_rate(device_info.sample_rate);
+                Self {
+                    cmd_tx,
+                    trash_rx,
+                    recorder,
+                    telemetry,
+                    device_info,
+                    _stream: Some(stream),
+                }
+            }
             Err(reason) => Self {
                 cmd_tx,
                 trash_rx,
+                recorder,
                 telemetry,
                 device_info: AudioDeviceInfo {
                     name: "No audio output".to_string(),
@@ -629,6 +670,7 @@ impl AudioEngine {
     fn start_default_stream(
         cmd_rx: Consumer<AudioCommand>,
         trash_tx: Producer<TrashItem>,
+        rec_tap: RecorderTap,
         telemetry: Arc<SharedTelemetry>,
     ) -> Result<(Stream, AudioDeviceInfo), String> {
         let host = cpal::default_host();
@@ -648,7 +690,7 @@ impl AudioEngine {
         let sample_format = supported.sample_format();
         let config = supported.config();
 
-        let mut rt_state = RtMixerState::new(sample_rate as f64, cmd_rx, trash_tx, telemetry);
+        let mut rt_state = RtMixerState::new(sample_rate as f64, cmd_rx, trash_tx, rec_tap, telemetry);
         rt_state.deck_a.set_output_sample_rate(sample_rate as f64);
         rt_state.deck_b.set_output_sample_rate(sample_rate as f64);
         rt_state.sampler.set_output_sample_rate(sample_rate as f64);
@@ -711,6 +753,22 @@ impl AudioEngine {
 
     pub fn device_info(&self) -> &AudioDeviceInfo {
         &self.device_info
+    }
+
+    pub fn start_recording(&mut self, path: PathBuf) -> Result<(), String> {
+        self.recorder.start(path)
+    }
+
+    pub fn stop_recording(&mut self) -> Result<RecordingSummary, String> {
+        self.recorder.stop()
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recorder.is_recording()
+    }
+
+    pub fn recording_elapsed_secs(&self) -> f64 {
+        self.recorder.elapsed_secs()
     }
 }
 
@@ -782,8 +840,9 @@ mod tests {
 
         let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(32);
         let (trash_tx, _trash_rx) = RingBuffer::<TrashItem>::new(8);
+        let (rec_tap, _recorder) = MasterRecorder::new_pair(fs);
         let telemetry = Arc::new(SharedTelemetry::default());
-        let mut rt = RtMixerState::new(fs as f64, cmd_rx, trash_tx, telemetry);
+        let mut rt = RtMixerState::new(fs as f64, cmd_rx, trash_tx, rec_tap, telemetry);
 
         // Load and play Deck B, keep crossfader hard left (-1.0) so Deck B is muted in Master,
         // enable PFL on Deck B, and enable SplitMono with cue_mix = 0.0 (pure cue in headphones).
