@@ -13,8 +13,8 @@
 - [x] T21: SQLite DB & VirtualDJ `database.xml` Importer (`Cargo.toml`, `src/library/db.rs`, `src/library/vdj_import.rs`, `src/library/mod.rs`) | Specs: S21 | Route: inline | Commit: 51c59db
 - [x] T22: Automix Engine (`src/library/automix.rs`, `src/library/mod.rs`) | Specs: S22 | Route: inline | Commit: b70abb5
 - [x] T23: USB MIDI Controller Engine (`src/midi/mod.rs`, `src/main.rs`) | Specs: S23 | Route: inline | Commit: e601e19
-- [x] T24: Real Dual-Stem Playback & AI Stem Worker (`src/analysis/stems.rs`, `src/analysis/mod.rs`, `src/audio/deck.rs`, `src/audio/engine.rs`) | Specs: S24 | Route: inline | Commit: pending
-- [ ] T25: Full UI Integration & Hardening (`src/ui/app.rs`, `src/main.rs`) | Specs: S25 | Route: inline | Commit: pending
+- [x] T24: Real Dual-Stem Playback & AI Stem Worker (`src/analysis/stems.rs`, `src/analysis/mod.rs`, `src/audio/deck.rs`, `src/audio/engine.rs`) | Specs: S24 | Route: inline | Commit: 2b61e94
+- [x] T25: Full UI Integration & Hardening (`src/ui/app.rs`, `src/analysis/stems.rs`, `src/main.rs`) | Specs: S25 | Route: inline | Commit: pending
 
 ## Log
 - L1: "adelante continua con lo de demas" (WSL reached `index.crates.io` online, implementing SQLite + VDJ import, Automix, USB MIDI via `midir`, and real dual-stem AI playback + on-demand `demucs`/cached stems).

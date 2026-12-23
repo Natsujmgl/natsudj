@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Key, Sense, Vec2};
 
 use crate::analysis::loader::{LoadStatus, LoadTarget, TrackData, TrackLoader};
+use crate::analysis::stems::{StemJobStatus, StemSeparatorWorker};
 use crate::analysis::stream::StreamMetadata;
 use crate::audio::deck::{DeckId, PitchRange, NUM_HOT_CUES};
 use crate::audio::engine::{AudioCommand, AudioEngine, CrossfaderCurve, OutputRoutingMode};
@@ -12,7 +13,11 @@ use crate::audio::fx::FxKind;
 use crate::audio::sampler::{builtin_starter_pads, NUM_SAMPLER_PADS};
 use crate::config::AppConfig;
 use crate::external::{ExternalCommand, ExternalControlServer};
+use crate::library::automix::{AutomixAction, AutomixEngine, DeckSnapshot};
+use crate::library::db::LibraryDb;
+use crate::library::vdj_import::{default_vdj_database_path, import_vdj_database_file};
 use crate::library::LibraryBrowser;
+use crate::midi::{MidiAction, MidiManager};
 use crate::ui::widgets::{
     eq_band_row, format_time, jog_wheel, overview_waveform, parallel_waveform, vu_meter, BG_DARK,
     CUE_COLOR, DECK_A_COLOR, DECK_B_COLOR, HOT_CUE_COLORS, PANEL_BG,
@@ -28,6 +33,9 @@ struct DeckUiState {
     pitch_pct: f32,
     pitch_range: PitchRange,
     keylock: bool,
+    ai_stems_active: bool,
+    stems_loading: bool,
+    stems_error: Option<String>,
     fx_kind: FxKind,
     fx_wet: f32,
     brake_held: bool,
@@ -58,6 +66,9 @@ impl Default for DeckUiState {
             pitch_pct: 0.0,
             pitch_range: PitchRange::Pct16,
             keylock: false,
+            ai_stems_active: false,
+            stems_loading: false,
+            stems_error: None,
             fx_kind: FxKind::Off,
             fx_wet: 0.45,
             brake_held: false,
@@ -98,16 +109,29 @@ pub struct DjApp {
     selected_pad_slot: usize,
     sampler_volume: f32,
     library: LibraryBrowser,
+    db: Option<LibraryDb>,
+    automix: AutomixEngine,
+    midi: MidiManager,
+    stem_worker: StemSeparatorWorker,
     external: ExternalControlServer,
     external_port_edit: u16,
     show_shortcuts_window: bool,
     show_external_window: bool,
+    show_midi_window: bool,
+    show_automix_window: bool,
+    vdj_import_status: Option<String>,
+    last_frame_time: Instant,
     last_config_error: Option<String>,
 }
 
 impl DjApp {
     pub fn new() -> Self {
         let cfg = AppConfig::load();
+        let db = LibraryDb::open_default().ok();
+        let saved_midi = db
+            .as_ref()
+            .map(|d| d.load_midi_bindings())
+            .unwrap_or_default();
         let mut engine = AudioEngine::new();
         let loader = TrackLoader::new();
 
@@ -153,10 +177,18 @@ impl DjApp {
             selected_pad_slot: 0,
             sampler_volume: 0.85,
             library,
+            db,
+            automix: AutomixEngine::new(),
+            midi: MidiManager::new(&saved_midi),
+            stem_worker: StemSeparatorWorker::new(),
             external: ExternalControlServer::new(cfg.external_port),
             external_port_edit: cfg.external_port,
             show_shortcuts_window: false,
             show_external_window: false,
+            show_midi_window: false,
+            show_automix_window: false,
+            vdj_import_status: None,
+            last_frame_time: Instant::now(),
             last_config_error: None,
         }
     }
@@ -209,12 +241,31 @@ impl DjApp {
             match status {
                 LoadStatus::Loaded { target, track } => match target {
                     LoadTarget::Deck(deck) => {
+                        let track_path = track.path.clone();
+                        let detected_bpm = track.bpm;
+                        let saved_rec = self.db.as_ref().and_then(|d| d.get_track(&track_path));
+                        if let Some(db) = &self.db {
+                            if let Some(bpm) = detected_bpm {
+                                db.upsert_bpm(&track_path, bpm);
+                            }
+                            db.increment_play_count(&track_path);
+                        }
                         let state = self.deck_state_mut(deck);
                         state.track = Some(Arc::clone(&track));
                         state.stream_meta = None;
+                        state.ai_stems_active = false;
+                        state.stems_loading = false;
+                        state.stems_error = None;
                         state.loading = false;
                         state.error = None;
                         let _ = self.engine.send(AudioCommand::LoadTrack { deck, track });
+                        if let Some(rec) = saved_rec {
+                            let _ = self.engine.send(AudioCommand::RestoreCues {
+                                deck,
+                                cue_secs: rec.cue_secs,
+                                hot_cues_secs: rec.hot_cues_secs,
+                            });
+                        }
                     }
                     LoadTarget::SamplerPad(slot) => {
                         if slot < NUM_SAMPLER_PADS {
@@ -239,6 +290,193 @@ impl DjApp {
                     }
                 }
             }
+        }
+    }
+
+    fn poll_stems(&mut self) {
+        while let Some(status) = self.stem_worker.try_recv() {
+            match status {
+                StemJobStatus::Ready { deck, stems } => {
+                    let state = self.deck_state_mut(deck);
+                    state.stems_loading = false;
+                    state.ai_stems_active = true;
+                    state.stems_error = None;
+                    let _ = self.engine.send(AudioCommand::LoadStems { deck, stems });
+                }
+                StemJobStatus::Error { deck, message } => {
+                    let state = self.deck_state_mut(deck);
+                    state.stems_loading = false;
+                    state.stems_error = Some(message);
+                }
+            }
+        }
+    }
+
+    fn poll_midi(&mut self) {
+        let (events, changed) = self.midi.poll_events();
+        if changed {
+            let saved = self.midi.to_saved_bindings();
+            if let Some(db) = &mut self.db {
+                let _ = db.save_midi_bindings(&saved);
+            }
+        }
+        for (action, val) in events {
+            let norm = val as f32 / 127.0;
+            match action {
+                MidiAction::PlayA => {
+                    let _ = self.engine.send(AudioCommand::TogglePlay(DeckId::A));
+                }
+                MidiAction::CueA => {
+                    let _ = self.engine.send(AudioCommand::CuePress(DeckId::A));
+                    let _ = self.engine.send(AudioCommand::CueRelease(DeckId::A));
+                }
+                MidiAction::PlayB => {
+                    let _ = self.engine.send(AudioCommand::TogglePlay(DeckId::B));
+                }
+                MidiAction::CueB => {
+                    let _ = self.engine.send(AudioCommand::CuePress(DeckId::B));
+                    let _ = self.engine.send(AudioCommand::CueRelease(DeckId::B));
+                }
+                MidiAction::Crossfader => {
+                    self.crossfader = norm * 2.0 - 1.0;
+                    let _ = self
+                        .engine
+                        .send(AudioCommand::SetCrossfader(self.crossfader));
+                }
+                MidiAction::GainA => {
+                    self.deck_a.gain = norm * 2.0;
+                    let _ = self.engine.send(AudioCommand::SetGain {
+                        deck: DeckId::A,
+                        gain: self.deck_a.gain,
+                    });
+                }
+                MidiAction::GainB => {
+                    self.deck_b.gain = norm * 2.0;
+                    let _ = self.engine.send(AudioCommand::SetGain {
+                        deck: DeckId::B,
+                        gain: self.deck_b.gain,
+                    });
+                }
+                MidiAction::FilterA => {
+                    self.deck_a.filter = norm * 2.0 - 1.0;
+                    let _ = self.engine.send(AudioCommand::SetFilter {
+                        deck: DeckId::A,
+                        value: self.deck_a.filter,
+                    });
+                }
+                MidiAction::FilterB => {
+                    self.deck_b.filter = norm * 2.0 - 1.0;
+                    let _ = self.engine.send(AudioCommand::SetFilter {
+                        deck: DeckId::B,
+                        value: self.deck_b.filter,
+                    });
+                }
+                MidiAction::VocalA => {
+                    self.deck_a.vocal = norm * 1.5;
+                    let _ = self.engine.send(AudioCommand::SetVocalInst {
+                        deck: DeckId::A,
+                        vocal: self.deck_a.vocal,
+                        inst: self.deck_a.inst,
+                    });
+                }
+                MidiAction::InstA => {
+                    self.deck_a.inst = norm * 1.5;
+                    let _ = self.engine.send(AudioCommand::SetVocalInst {
+                        deck: DeckId::A,
+                        vocal: self.deck_a.vocal,
+                        inst: self.deck_a.inst,
+                    });
+                }
+                MidiAction::VocalB => {
+                    self.deck_b.vocal = norm * 1.5;
+                    let _ = self.engine.send(AudioCommand::SetVocalInst {
+                        deck: DeckId::B,
+                        vocal: self.deck_b.vocal,
+                        inst: self.deck_b.inst,
+                    });
+                }
+                MidiAction::InstB => {
+                    self.deck_b.inst = norm * 1.5;
+                    let _ = self.engine.send(AudioCommand::SetVocalInst {
+                        deck: DeckId::B,
+                        vocal: self.deck_b.vocal,
+                        inst: self.deck_b.inst,
+                    });
+                }
+                MidiAction::SamplerPad(slot) => {
+                    let _ = self.engine.send(AudioCommand::SamplerTrigger(slot));
+                }
+            }
+        }
+    }
+
+    fn deck_snapshot(&self, deck: DeckId) -> DeckSnapshot {
+        let state = match deck {
+            DeckId::A => &self.deck_a,
+            DeckId::B => &self.deck_b,
+        };
+        let tel = self.engine.telemetry();
+        let pos = tel.position(deck);
+        let playing = tel.is_active(deck);
+        let (loaded, remaining_secs) = if let Some(track) = &state.track {
+            let el = pos / track.sample_rate as f64;
+            (true, (track.duration_secs - el).max(0.0))
+        } else if let Some(meta) = &state.stream_meta {
+            let el = pos / meta.sample_rate as f64;
+            (true, (meta.duration_secs - el).max(0.0))
+        } else {
+            (false, 0.0)
+        };
+        DeckSnapshot {
+            loaded,
+            loading: state.loading,
+            playing,
+            remaining_secs,
+        }
+    }
+
+    fn tick_automix(&mut self, dt_secs: f32) {
+        let snap_a = self.deck_snapshot(DeckId::A);
+        let snap_b = self.deck_snapshot(DeckId::B);
+        let actions = self
+            .automix
+            .tick(dt_secs, snap_a, snap_b, &self.library.played_tracks);
+        for action in actions {
+            match action {
+                AutomixAction::LoadNext { deck, path } => {
+                    self.request_load_target(LoadTarget::Deck(deck), path);
+                }
+                AutomixAction::StartPlay(deck) => {
+                    let _ = self.engine.send(AudioCommand::TogglePlay(deck));
+                }
+                AutomixAction::SetCrossfader(x) => {
+                    self.crossfader = x.clamp(-1.0, 1.0);
+                    let _ = self
+                        .engine
+                        .send(AudioCommand::SetCrossfader(self.crossfader));
+                }
+            }
+        }
+    }
+
+    fn persist_cue_secs(&self, deck: DeckId, pos_frame: f64) {
+        let (state, sr) = match deck {
+            DeckId::A => (&self.deck_a, self.deck_a.track.as_ref().map(|t| t.sample_rate)),
+            DeckId::B => (&self.deck_b, self.deck_b.track.as_ref().map(|t| t.sample_rate)),
+        };
+        if let (Some(db), Some(track), Some(sample_rate)) = (&self.db, &state.track, sr) {
+            db.save_cue_secs(&track.path, pos_frame / sample_rate as f64);
+        }
+    }
+
+    fn persist_hot_cue_secs(&self, deck: DeckId, slot: usize, frame: Option<f64>) {
+        let state = match deck {
+            DeckId::A => &self.deck_a,
+            DeckId::B => &self.deck_b,
+        };
+        if let (Some(db), Some(track)) = (&self.db, &state.track) {
+            let secs = frame.map(|f| f / track.sample_rate as f64);
+            db.save_hot_cue_secs(&track.path, slot, secs);
         }
     }
 
@@ -607,6 +845,39 @@ impl DjApp {
                         self.show_external_window = !self.show_external_window;
                     }
 
+                    let midi_connected = self.midi.connected_port.is_some();
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("MIDI").size(11.0))
+                                .fill(if midi_connected {
+                                    Color32::from_rgb(45, 155, 85)
+                                } else if self.show_midi_window {
+                                    Color32::from_rgb(65, 72, 90)
+                                } else {
+                                    Color32::from_rgb(42, 46, 56)
+                                }),
+                        )
+                        .clicked()
+                    {
+                        self.show_midi_window = !self.show_midi_window;
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("AUTOMIX").size(10.5))
+                                .fill(if self.automix.enabled {
+                                    Color32::from_rgb(45, 155, 85)
+                                } else if self.show_automix_window {
+                                    Color32::from_rgb(65, 72, 90)
+                                } else {
+                                    Color32::from_rgb(42, 46, 56)
+                                }),
+                        )
+                        .clicked()
+                    {
+                        self.show_automix_window = !self.show_automix_window;
+                    }
+
                     if ui
                         .add(
                             egui::Button::new(egui::RichText::new("AUTO-GAIN").size(10.5))
@@ -815,6 +1086,47 @@ impl DjApp {
                         self.selected_pad_slot = (self.selected_pad_slot + 1) % NUM_SAMPLER_PADS;
                     }
 
+                    if ui
+                        .button("Importar VDJ")
+                        .on_hover_text("Import read-only BPM & Cues from VirtualDJ database.xml")
+                        .clicked()
+                    {
+                        let chosen = default_vdj_database_path().or_else(|| {
+                            rfd::FileDialog::new()
+                                .add_filter("VirtualDJ DB", &["xml"])
+                                .pick_file()
+                        });
+                        if let Some(xml_path) = chosen {
+                            match import_vdj_database_file(&xml_path) {
+                                Ok(entries) => {
+                                    if let Some(db) = &mut self.db {
+                                        match db.import_vdj(&entries) {
+                                            Ok(n) => {
+                                                self.vdj_import_status =
+                                                    Some(format!("VDJ: {n} temas importados"));
+                                            }
+                                            Err(err) => {
+                                                self.vdj_import_status =
+                                                    Some(format!("VDJ error: {err}"));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    self.vdj_import_status = Some(format!("VDJ error: {err}"));
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(status) = &self.vdj_import_status {
+                        ui.label(
+                            egui::RichText::new(status)
+                                .size(11.0)
+                                .color(Color32::from_rgb(130, 220, 155)),
+                        );
+                    }
+
                     ui.label(
                         egui::RichText::new(self.library.current_dir.to_string_lossy().as_ref())
                             .size(11.5)
@@ -904,6 +1216,23 @@ impl DjApp {
                                             LoadTarget::SamplerPad(self.selected_pad_slot),
                                             entry.path.clone(),
                                         ));
+                                    }
+
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("+Q")
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(80, 95, 130))
+                                            .min_size(Vec2::new(26.0, 20.0)),
+                                        )
+                                        .on_hover_text("Add track to Automix queue")
+                                        .clicked()
+                                    {
+                                        self.automix.enqueue(entry.path.clone());
                                     }
 
                                     if self.library.is_played(&entry.path) {
@@ -1076,6 +1405,9 @@ impl DjApp {
         let hot_cues = telemetry.hot_cues(deck);
         let loop_st = telemetry.loop_state(deck);
         let loop_range = loop_st.active.then_some((loop_st.start_frame, loop_st.end_frame));
+
+        let mut persist_cue = false;
+        let mut persist_hc: Option<(usize, Option<f64>)> = None;
 
         let mut picked_file: Option<PathBuf> = None;
 
@@ -1344,6 +1676,7 @@ impl DjApp {
                                 .clicked()
                             {
                                 let _ = self.engine.send(AudioCommand::SetCueHere(deck));
+                                persist_cue = true;
                             }
                         });
 
@@ -1523,8 +1856,12 @@ impl DjApp {
                             .on_hover_text("Left-click: Set/Jump | Right-click: Clear");
                         if resp.clicked() {
                             let _ = self.engine.send(AudioCommand::HotCueTrigger { deck, slot });
+                            if hot_cues[slot].is_none() {
+                                persist_hc = Some((slot, Some(pos_frame)));
+                            }
                         } else if resp.secondary_clicked() {
                             let _ = self.engine.send(AudioCommand::HotCueClear { deck, slot });
+                            persist_hc = Some((slot, None));
                         }
                     }
                 });
@@ -1645,9 +1982,76 @@ impl DjApp {
                             active: brake_down,
                         });
                     }
+
+                    let stems_label = if state.stems_loading {
+                        "..."
+                    } else if state.ai_stems_active {
+                        "AI ON"
+                    } else {
+                        "STEMS"
+                    };
+                    let stems_resp = ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(stems_label).size(10.0).strong(),
+                            )
+                            .fill(if state.ai_stems_active {
+                                Color32::from_rgb(135, 70, 200)
+                            } else {
+                                Color32::from_rgb(48, 44, 62)
+                            })
+                            .min_size(Vec2::new(48.0, 20.0)),
+                        )
+                        .on_hover_text(
+                            "Left-click: Load cached/Demucs AI stems | Right-click: Pick vocals+inst files",
+                        );
+                    if stems_resp.clicked() && !state.stems_loading {
+                        if let Some(track) = &state.track {
+                            state.stems_loading = true;
+                            state.stems_error = None;
+                            self.stem_worker
+                                .request_auto(deck, track.path.clone(), track.bpm);
+                        }
+                    } else if stems_resp.secondary_clicked() && !state.stems_loading {
+                        if let Some(track) = &state.track {
+                            if let Some(v_path) = rfd::FileDialog::new()
+                                .set_title("Seleccionar archivo VOCALS")
+                                .add_filter("Audio", &["wav", "mp3", "flac", "ogg"])
+                                .set_directory(&self.library.current_dir)
+                                .pick_file()
+                            {
+                                if let Some(i_path) = rfd::FileDialog::new()
+                                    .set_title("Seleccionar archivo INSTRUMENTAL")
+                                    .add_filter("Audio", &["wav", "mp3", "flac", "ogg"])
+                                    .set_directory(&self.library.current_dir)
+                                    .pick_file()
+                                {
+                                    state.stems_loading = true;
+                                    state.stems_error = None;
+                                    self.stem_worker.request_manual_pair(
+                                        deck,
+                                        v_path,
+                                        i_path,
+                                        track.path.clone(),
+                                        track.bpm,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 });
+
+                if let Some(stem_err) = &state.stems_error {
+                    ui.label(egui::RichText::new(stem_err).color(CUE_COLOR).size(10.0));
+                }
             });
 
+        if persist_cue {
+            self.persist_cue_secs(deck, pos_frame);
+        }
+        if let Some((slot, frame)) = persist_hc {
+            self.persist_hot_cue_secs(deck, slot, frame);
+        }
         if let Some(path) = picked_file {
             self.request_load_target(LoadTarget::Deck(deck), path);
         }
@@ -2119,6 +2523,192 @@ impl DjApp {
             self.save_config();
         }
     }
+
+    fn render_midi_window(&mut self, ctx: &egui::Context) {
+        if !self.show_midi_window {
+            return;
+        }
+        let mut open = self.show_midi_window;
+        let mut bindings_dirty = false;
+
+        egui::Window::new("Controladora MIDI (USB)")
+            .open(&mut open)
+            .collapsible(true)
+            .resizable(true)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Actualizar puertos").clicked() {
+                        self.midi.refresh_ports();
+                    }
+                    if self.midi.connected_port.is_some() && ui.button("Desconectar").clicked() {
+                        self.midi.disconnect();
+                    }
+                });
+
+                if let Some(name) = &self.midi.connected_port {
+                    ui.label(
+                        egui::RichText::new(format!("Conectado: {name}"))
+                            .color(Color32::from_rgb(75, 220, 110))
+                            .size(11.5),
+                    );
+                } else if self.midi.available_ports.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No se detectaron controladoras MIDI.")
+                            .color(Color32::GRAY)
+                            .size(11.0),
+                    );
+                } else {
+                    let ports = self.midi.available_ports.clone();
+                    for (idx, port_name) in ports.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(port_name);
+                            if ui.button("Conectar").clicked() {
+                                self.midi.connect(idx);
+                            }
+                        });
+                    }
+                }
+
+                if let Some(err) = &self.midi.last_error {
+                    ui.label(egui::RichText::new(err).color(DECK_B_COLOR).size(11.0));
+                }
+                if let Some(ev) = self.midi.last_event {
+                    let kind = if ev.is_cc { "CC" } else { "Note" };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Último: Ch{} {} #{} = {}",
+                            ev.channel + 1,
+                            kind,
+                            ev.number,
+                            ev.value
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(CUE_COLOR),
+                    );
+                }
+
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for (action, label) in MidiAction::all_learnable() {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(label).size(11.0));
+                                let assigned = self.midi.binding_for(action).map(|b| {
+                                    format!(
+                                        "Ch{} {}#{}",
+                                        b.channel + 1,
+                                        if b.is_cc { "CC" } else { "N" },
+                                        b.number
+                                    )
+                                });
+                                let learning_this = self.midi.learning == Some(action);
+                                let learn_lbl = if learning_this {
+                                    "Mové un control..."
+                                } else {
+                                    assigned.as_deref().unwrap_or("Learn")
+                                };
+                                if ui.button(learn_lbl).clicked() {
+                                    self.midi.learning = if learning_this {
+                                        None
+                                    } else {
+                                        Some(action)
+                                    };
+                                }
+                                if assigned.is_some()
+                                    && ui.button("x").clicked()
+                                    && self.midi.clear_binding(action)
+                                {
+                                    bindings_dirty = true;
+                                }
+                            });
+                        }
+                    });
+            });
+
+        self.show_midi_window = open;
+        if bindings_dirty {
+            let saved = self.midi.to_saved_bindings();
+            if let Some(db) = &mut self.db {
+                let _ = db.save_midi_bindings(&saved);
+            }
+        }
+    }
+
+    fn render_automix_window(&mut self, ctx: &egui::Context) {
+        if !self.show_automix_window {
+            return;
+        }
+        let mut open = self.show_automix_window;
+        let mut remove_idx = None;
+
+        egui::Window::new("Automix")
+            .open(&mut open)
+            .collapsible(true)
+            .resizable(true)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let toggle_lbl = if self.automix.enabled {
+                        "Pausar Automix"
+                    } else {
+                        "Activar Automix"
+                    };
+                    if ui
+                        .add(egui::Button::new(toggle_lbl).fill(if self.automix.enabled {
+                            Color32::from_rgb(45, 155, 85)
+                        } else {
+                            Color32::from_rgb(55, 62, 78)
+                        }))
+                        .clicked()
+                    {
+                        self.automix.set_enabled(!self.automix.enabled);
+                    }
+                    if ui.button("Vaciar cola").clicked() {
+                        self.automix.clear();
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Transición (s):");
+                    ui.add(egui::Slider::new(&mut self.automix.transition_secs, 3.0..=20.0));
+                });
+                ui.checkbox(&mut self.automix.skip_played, "Saltar temas ya reproducidos");
+                ui.separator();
+
+                if self.automix.queue.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Cola vacía. Usá [+Q] en el explorador para agregar temas.")
+                            .size(11.0)
+                            .color(Color32::GRAY),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            for (idx, path) in self.automix.queue.iter().enumerate() {
+                                let name = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("track");
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{}. {name}", idx + 1));
+                                    if ui.button("x").clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            }
+                        });
+                }
+            });
+
+        if let Some(idx) = remove_idx {
+            self.automix.remove(idx);
+        }
+        self.show_automix_window = open;
+    }
 }
 
 impl Default for DjApp {
@@ -2129,9 +2719,19 @@ impl Default for DjApp {
 
 impl eframe::App for DjApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let dt_secs = now
+            .duration_since(self.last_frame_time)
+            .as_secs_f32()
+            .min(0.5);
+        self.last_frame_time = now;
+
         self.engine.collect_garbage();
         self.poll_loader();
+        self.poll_stems();
+        self.poll_midi();
         self.poll_external_commands();
+        self.tick_automix(dt_secs);
 
         let telemetry = Arc::clone(self.engine.telemetry());
         let active_a = telemetry.is_active(DeckId::A);
@@ -2163,6 +2763,8 @@ impl eframe::App for DjApp {
 
         self.render_floating_shortcuts(ctx);
         self.render_external_window(ctx);
+        self.render_midi_window(ctx);
+        self.render_automix_window(ctx);
 
         let interval = if active_a || active_b || self.deck_a.loading || self.deck_b.loading {
             Duration::from_millis(33)

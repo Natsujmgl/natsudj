@@ -18,9 +18,12 @@ pub struct StemTrackData {
     pub instrumental: Arc<[i16]>,
     pub sample_rate: u32,
     pub total_frames: usize,
+    #[allow(dead_code)]
     pub duration_secs: f64,
+    #[allow(dead_code)]
     pub title: String,
     pub path: PathBuf,
+    #[allow(dead_code)]
     pub waveform: Vec<WaveformPeak>,
     pub bpm: Option<f32>,
     pub auto_gain: f32,
