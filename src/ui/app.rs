@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,7 +24,443 @@ use crate::ui::widgets::{
     CUE_COLOR, DECK_A_COLOR, DECK_B_COLOR, HOT_CUE_COLORS, PANEL_BG,
 };
 
-const PAD_KEY_HINTS: [&str; NUM_SAMPLER_PADS] = ["Z", "X", "C", "V", "B", "N", "M", ","];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutAction {
+    PlayA = 0,
+    CueA,
+    SetCueA,
+    Loop4A,
+    HotCueA1,
+    HotCueA2,
+    HotCueA3,
+    HotCueA4,
+    PlayB,
+    CueB,
+    SetCueB,
+    Loop4B,
+    HotCueB1,
+    HotCueB2,
+    HotCueB3,
+    HotCueB4,
+    Pad1,
+    Pad2,
+    Pad3,
+    Pad4,
+    Pad5,
+    Pad6,
+    Pad7,
+    Pad8,
+    StopPads,
+    XfLeft,
+    XfCenter,
+    XfRight,
+    ToggleKeyboard,
+}
+
+impl ShortcutAction {
+    const COUNT: usize = 29;
+
+    const ALL: [ShortcutAction; Self::COUNT] = [
+        Self::PlayA,
+        Self::CueA,
+        Self::SetCueA,
+        Self::Loop4A,
+        Self::HotCueA1,
+        Self::HotCueA2,
+        Self::HotCueA3,
+        Self::HotCueA4,
+        Self::PlayB,
+        Self::CueB,
+        Self::SetCueB,
+        Self::Loop4B,
+        Self::HotCueB1,
+        Self::HotCueB2,
+        Self::HotCueB3,
+        Self::HotCueB4,
+        Self::Pad1,
+        Self::Pad2,
+        Self::Pad3,
+        Self::Pad4,
+        Self::Pad5,
+        Self::Pad6,
+        Self::Pad7,
+        Self::Pad8,
+        Self::StopPads,
+        Self::XfLeft,
+        Self::XfCenter,
+        Self::XfRight,
+        Self::ToggleKeyboard,
+    ];
+
+    fn pad(slot: usize) -> Option<Self> {
+        match slot {
+            0 => Some(Self::Pad1),
+            1 => Some(Self::Pad2),
+            2 => Some(Self::Pad3),
+            3 => Some(Self::Pad4),
+            4 => Some(Self::Pad5),
+            5 => Some(Self::Pad6),
+            6 => Some(Self::Pad7),
+            7 => Some(Self::Pad8),
+            _ => None,
+        }
+    }
+
+    fn hot_cue(deck: DeckId, slot: usize) -> Option<Self> {
+        match (deck, slot) {
+            (DeckId::A, 0) => Some(Self::HotCueA1),
+            (DeckId::A, 1) => Some(Self::HotCueA2),
+            (DeckId::A, 2) => Some(Self::HotCueA3),
+            (DeckId::A, 3) => Some(Self::HotCueA4),
+            (DeckId::B, 0) => Some(Self::HotCueB1),
+            (DeckId::B, 1) => Some(Self::HotCueB2),
+            (DeckId::B, 2) => Some(Self::HotCueB3),
+            (DeckId::B, 3) => Some(Self::HotCueB4),
+            _ => None,
+        }
+    }
+
+    fn config_id(self) -> &'static str {
+        match self {
+            Self::PlayA => "play_a",
+            Self::CueA => "cue_a",
+            Self::SetCueA => "set_cue_a",
+            Self::Loop4A => "loop4_a",
+            Self::HotCueA1 => "hc_a_1",
+            Self::HotCueA2 => "hc_a_2",
+            Self::HotCueA3 => "hc_a_3",
+            Self::HotCueA4 => "hc_a_4",
+            Self::PlayB => "play_b",
+            Self::CueB => "cue_b",
+            Self::SetCueB => "set_cue_b",
+            Self::Loop4B => "loop4_b",
+            Self::HotCueB1 => "hc_b_1",
+            Self::HotCueB2 => "hc_b_2",
+            Self::HotCueB3 => "hc_b_3",
+            Self::HotCueB4 => "hc_b_4",
+            Self::Pad1 => "pad_1",
+            Self::Pad2 => "pad_2",
+            Self::Pad3 => "pad_3",
+            Self::Pad4 => "pad_4",
+            Self::Pad5 => "pad_5",
+            Self::Pad6 => "pad_6",
+            Self::Pad7 => "pad_7",
+            Self::Pad8 => "pad_8",
+            Self::StopPads => "stop_pads",
+            Self::XfLeft => "xf_left",
+            Self::XfCenter => "xf_center",
+            Self::XfRight => "xf_right",
+            Self::ToggleKeyboard => "toggle_keyboard",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::PlayA => "Play / Pausa Deck A",
+            Self::CueA => "Cue Deck A",
+            Self::SetCueA => "Marcar Cue Deck A",
+            Self::Loop4A => "Loop 4 tiempos Deck A",
+            Self::HotCueA1 => "Punto rápido 1 (Deck A)",
+            Self::HotCueA2 => "Punto rápido 2 (Deck A)",
+            Self::HotCueA3 => "Punto rápido 3 (Deck A)",
+            Self::HotCueA4 => "Punto rápido 4 (Deck A)",
+            Self::PlayB => "Play / Pausa Deck B",
+            Self::CueB => "Cue Deck B",
+            Self::SetCueB => "Marcar Cue Deck B",
+            Self::Loop4B => "Loop 4 tiempos Deck B",
+            Self::HotCueB1 => "Punto rápido 1 (Deck B)",
+            Self::HotCueB2 => "Punto rápido 2 (Deck B)",
+            Self::HotCueB3 => "Punto rápido 3 (Deck B)",
+            Self::HotCueB4 => "Punto rápido 4 (Deck B)",
+            Self::Pad1 => "Jingle / Pad 1",
+            Self::Pad2 => "Jingle / Pad 2",
+            Self::Pad3 => "Jingle / Pad 3",
+            Self::Pad4 => "Jingle / Pad 4",
+            Self::Pad5 => "Jingle / Pad 5",
+            Self::Pad6 => "Jingle / Pad 6",
+            Self::Pad7 => "Jingle / Pad 7",
+            Self::Pad8 => "Jingle / Pad 8",
+            Self::StopPads => "Frenar todos los Jingles",
+            Self::XfLeft => "Crossfader a la Izquierda (A)",
+            Self::XfCenter => "Crossfader al Centro",
+            Self::XfRight => "Crossfader a la Derecha (B)",
+            Self::ToggleKeyboard => "Mostrar / Ocultar Teclado",
+        }
+    }
+
+    fn default_key(self) -> Key {
+        match self {
+            Self::PlayA => Key::F1,
+            Self::CueA => Key::F2,
+            Self::SetCueA => Key::F3,
+            Self::Loop4A => Key::F4,
+            Self::HotCueA1 => Key::Num1,
+            Self::HotCueA2 => Key::Num2,
+            Self::HotCueA3 => Key::Num3,
+            Self::HotCueA4 => Key::Num4,
+            Self::PlayB => Key::F5,
+            Self::CueB => Key::F6,
+            Self::SetCueB => Key::F7,
+            Self::Loop4B => Key::F8,
+            Self::HotCueB1 => Key::Num5,
+            Self::HotCueB2 => Key::Num6,
+            Self::HotCueB3 => Key::Num7,
+            Self::HotCueB4 => Key::Num8,
+            Self::Pad1 => Key::Z,
+            Self::Pad2 => Key::X,
+            Self::Pad3 => Key::C,
+            Self::Pad4 => Key::V,
+            Self::Pad5 => Key::B,
+            Self::Pad6 => Key::N,
+            Self::Pad7 => Key::M,
+            Self::Pad8 => Key::Comma,
+            Self::StopPads => Key::Escape,
+            Self::XfLeft => Key::ArrowLeft,
+            Self::XfCenter => Key::ArrowDown,
+            Self::XfRight => Key::ArrowRight,
+            Self::ToggleKeyboard => Key::Tab,
+        }
+    }
+}
+
+fn key_to_config_str(key: Key) -> Option<&'static str> {
+    Some(match key {
+        Key::A => "A",
+        Key::B => "B",
+        Key::C => "C",
+        Key::D => "D",
+        Key::E => "E",
+        Key::F => "F",
+        Key::G => "G",
+        Key::H => "H",
+        Key::I => "I",
+        Key::J => "J",
+        Key::K => "K",
+        Key::L => "L",
+        Key::M => "M",
+        Key::N => "N",
+        Key::O => "O",
+        Key::P => "P",
+        Key::Q => "Q",
+        Key::R => "R",
+        Key::S => "S",
+        Key::T => "T",
+        Key::U => "U",
+        Key::V => "V",
+        Key::W => "W",
+        Key::X => "X",
+        Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "Num0",
+        Key::Num1 => "Num1",
+        Key::Num2 => "Num2",
+        Key::Num3 => "Num3",
+        Key::Num4 => "Num4",
+        Key::Num5 => "Num5",
+        Key::Num6 => "Num6",
+        Key::Num7 => "Num7",
+        Key::Num8 => "Num8",
+        Key::Num9 => "Num9",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        Key::Space => "Space",
+        Key::Tab => "Tab",
+        Key::Escape => "Escape",
+        Key::Enter => "Enter",
+        Key::Backspace => "Backspace",
+        Key::Insert => "Insert",
+        Key::Delete => "Delete",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "PageUp",
+        Key::PageDown => "PageDown",
+        Key::ArrowUp => "ArrowUp",
+        Key::ArrowDown => "ArrowDown",
+        Key::ArrowLeft => "ArrowLeft",
+        Key::ArrowRight => "ArrowRight",
+        Key::Comma => "Comma",
+        Key::Period => "Period",
+        Key::Minus => "Minus",
+        Key::Plus => "Plus",
+        Key::Slash => "Slash",
+        Key::Semicolon => "Semicolon",
+        _ => return None,
+    })
+}
+
+fn str_to_key(s: &str) -> Option<Key> {
+    Some(match s {
+        "A" => Key::A,
+        "B" => Key::B,
+        "C" => Key::C,
+        "D" => Key::D,
+        "E" => Key::E,
+        "F" => Key::F,
+        "G" => Key::G,
+        "H" => Key::H,
+        "I" => Key::I,
+        "J" => Key::J,
+        "K" => Key::K,
+        "L" => Key::L,
+        "M" => Key::M,
+        "N" => Key::N,
+        "O" => Key::O,
+        "P" => Key::P,
+        "Q" => Key::Q,
+        "R" => Key::R,
+        "S" => Key::S,
+        "T" => Key::T,
+        "U" => Key::U,
+        "V" => Key::V,
+        "W" => Key::W,
+        "X" => Key::X,
+        "Y" => Key::Y,
+        "Z" => Key::Z,
+        "Num0" => Key::Num0,
+        "Num1" => Key::Num1,
+        "Num2" => Key::Num2,
+        "Num3" => Key::Num3,
+        "Num4" => Key::Num4,
+        "Num5" => Key::Num5,
+        "Num6" => Key::Num6,
+        "Num7" => Key::Num7,
+        "Num8" => Key::Num8,
+        "Num9" => Key::Num9,
+        "F1" => Key::F1,
+        "F2" => Key::F2,
+        "F3" => Key::F3,
+        "F4" => Key::F4,
+        "F5" => Key::F5,
+        "F6" => Key::F6,
+        "F7" => Key::F7,
+        "F8" => Key::F8,
+        "F9" => Key::F9,
+        "F10" => Key::F10,
+        "F11" => Key::F11,
+        "F12" => Key::F12,
+        "Space" => Key::Space,
+        "Tab" => Key::Tab,
+        "Escape" => Key::Escape,
+        "Enter" => Key::Enter,
+        "Backspace" => Key::Backspace,
+        "Insert" => Key::Insert,
+        "Delete" => Key::Delete,
+        "Home" => Key::Home,
+        "End" => Key::End,
+        "PageUp" => Key::PageUp,
+        "PageDown" => Key::PageDown,
+        "ArrowUp" => Key::ArrowUp,
+        "ArrowDown" => Key::ArrowDown,
+        "ArrowLeft" => Key::ArrowLeft,
+        "ArrowRight" => Key::ArrowRight,
+        "Comma" => Key::Comma,
+        "Period" => Key::Period,
+        "Minus" => Key::Minus,
+        "Plus" => Key::Plus,
+        "Slash" => Key::Slash,
+        "Semicolon" => Key::Semicolon,
+        _ => return None,
+    })
+}
+
+fn key_display(key: Key) -> &'static str {
+    match key {
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::Space => "Espacio",
+        Key::Escape => "Esc",
+        Key::ArrowLeft => "←",
+        Key::ArrowRight => "→",
+        Key::ArrowUp => "↑",
+        Key::ArrowDown => "↓",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Minus => "-",
+        Key::Plus => "+",
+        Key::Slash => "/",
+        Key::Semicolon => ";",
+        Key::Backspace => "Borrar",
+        Key::Delete => "Supr",
+        Key::Home => "Inicio",
+        Key::End => "Fin",
+        Key::PageUp => "RePág",
+        Key::PageDown => "AvPág",
+        other => key_to_config_str(other).unwrap_or("?"),
+    }
+}
+
+struct ShortcutMap {
+    keys: [Key; ShortcutAction::COUNT],
+}
+
+impl ShortcutMap {
+    fn defaults() -> Self {
+        let mut keys = [Key::F1; ShortcutAction::COUNT];
+        for action in ShortcutAction::ALL {
+            keys[action as usize] = action.default_key();
+        }
+        Self { keys }
+    }
+
+    fn from_config(map: &BTreeMap<String, String>) -> Self {
+        let mut out = Self::defaults();
+        for action in ShortcutAction::ALL {
+            if let Some(name) = map.get(action.config_id()) {
+                if let Some(k) = str_to_key(name) {
+                    out.keys[action as usize] = k;
+                }
+            }
+        }
+        out
+    }
+
+    fn to_config(&self) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for action in ShortcutAction::ALL {
+            let k = self.keys[action as usize];
+            if k != action.default_key() {
+                if let Some(s) = key_to_config_str(k) {
+                    map.insert(action.config_id().to_string(), s.to_string());
+                }
+            }
+        }
+        map
+    }
+
+    fn get(&self, action: ShortcutAction) -> Key {
+        self.keys[action as usize]
+    }
+
+    fn set(&mut self, action: ShortcutAction, key: Key) {
+        self.keys[action as usize] = key;
+    }
+
+    fn reset_defaults(&mut self) {
+        *self = Self::defaults();
+    }
+
+    fn label(&self, action: ShortcutAction) -> &'static str {
+        key_display(self.get(action))
+    }
+}
 
 struct DeckUiState {
     track: Option<Arc<TrackData>>,
@@ -115,7 +552,10 @@ pub struct DjApp {
     stem_worker: StemSeparatorWorker,
     external: ExternalControlServer,
     external_port_edit: u16,
+    shortcuts: ShortcutMap,
+    listening_shortcut: Option<ShortcutAction>,
     show_shortcuts_window: bool,
+    show_guide_window: bool,
     show_external_window: bool,
     show_midi_window: bool,
     show_automix_window: bool,
@@ -183,7 +623,10 @@ impl DjApp {
             stem_worker: StemSeparatorWorker::new(),
             external: ExternalControlServer::new(cfg.external_port),
             external_port_edit: cfg.external_port,
+            shortcuts: ShortcutMap::from_config(&cfg.key_bindings),
+            listening_shortcut: None,
             show_shortcuts_window: false,
+            show_guide_window: false,
             show_external_window: false,
             show_midi_window: false,
             show_automix_window: false,
@@ -205,6 +648,7 @@ impl DjApp {
             last_dir: Some(self.library.current_dir.clone()),
             sampler_paths: self.sampler_paths.clone(),
             external_port: self.external.port(),
+            key_bindings: self.shortcuts.to_config(),
         };
         if let Err(err) = cfg.save() {
             self.last_config_error = Some(err);
@@ -575,6 +1019,30 @@ impl DjApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if let Some(target_action) = self.listening_shortcut {
+            let captured = ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key, pressed: true, ..
+                    } = ev
+                    {
+                        return Some(*key);
+                    }
+                }
+                None
+            });
+            if let Some(key) = captured {
+                if key == Key::Escape {
+                    self.listening_shortcut = None;
+                } else if key_to_config_str(key).is_some() {
+                    self.shortcuts.set(target_action, key);
+                    self.listening_shortcut = None;
+                    self.save_config();
+                }
+            }
+            return;
+        }
+
         if ctx.wants_keyboard_input() {
             for (deck, state) in [(DeckId::A, &mut self.deck_a), (DeckId::B, &mut self.deck_b)] {
                 if state.cue_key_held {
@@ -587,6 +1055,7 @@ impl DjApp {
             return;
         }
 
+        let sc = &self.shortcuts;
         let (
             toggle_overlay,
             play_a,
@@ -606,41 +1075,41 @@ impl DjApp {
             shift_held,
         ) = ctx.input(|i| {
             let hc = [
-                (i.key_pressed(Key::Num1), DeckId::A, 0usize),
-                (i.key_pressed(Key::Num2), DeckId::A, 1usize),
-                (i.key_pressed(Key::Num3), DeckId::A, 2usize),
-                (i.key_pressed(Key::Num4), DeckId::A, 3usize),
-                (i.key_pressed(Key::Num5), DeckId::B, 0usize),
-                (i.key_pressed(Key::Num6), DeckId::B, 1usize),
-                (i.key_pressed(Key::Num7), DeckId::B, 2usize),
-                (i.key_pressed(Key::Num8), DeckId::B, 3usize),
+                (i.key_pressed(sc.get(ShortcutAction::HotCueA1)), DeckId::A, 0usize),
+                (i.key_pressed(sc.get(ShortcutAction::HotCueA2)), DeckId::A, 1usize),
+                (i.key_pressed(sc.get(ShortcutAction::HotCueA3)), DeckId::A, 2usize),
+                (i.key_pressed(sc.get(ShortcutAction::HotCueA4)), DeckId::A, 3usize),
+                (i.key_pressed(sc.get(ShortcutAction::HotCueB1)), DeckId::B, 0usize),
+                (i.key_pressed(sc.get(ShortcutAction::HotCueB2)), DeckId::B, 1usize),
+                (i.key_pressed(sc.get(ShortcutAction::HotCueB3)), DeckId::B, 2usize),
+                (i.key_pressed(sc.get(ShortcutAction::HotCueB4)), DeckId::B, 3usize),
             ];
             let pads = [
-                i.key_pressed(Key::Z) || i.key_pressed(Key::F9),
-                i.key_pressed(Key::X) || i.key_pressed(Key::F10),
-                i.key_pressed(Key::C) || i.key_pressed(Key::F11),
-                i.key_pressed(Key::V) || i.key_pressed(Key::F12),
-                i.key_pressed(Key::B),
-                i.key_pressed(Key::N),
-                i.key_pressed(Key::M),
-                i.key_pressed(Key::Comma),
+                i.key_pressed(sc.get(ShortcutAction::Pad1)),
+                i.key_pressed(sc.get(ShortcutAction::Pad2)),
+                i.key_pressed(sc.get(ShortcutAction::Pad3)),
+                i.key_pressed(sc.get(ShortcutAction::Pad4)),
+                i.key_pressed(sc.get(ShortcutAction::Pad5)),
+                i.key_pressed(sc.get(ShortcutAction::Pad6)),
+                i.key_pressed(sc.get(ShortcutAction::Pad7)),
+                i.key_pressed(sc.get(ShortcutAction::Pad8)),
             ];
             (
-                i.key_pressed(Key::Tab),
-                i.key_pressed(Key::Q) || i.key_pressed(Key::F1),
-                i.key_down(Key::W) || i.key_down(Key::F2),
-                i.key_pressed(Key::F3),
-                i.key_pressed(Key::F4),
-                i.key_pressed(Key::O) || i.key_pressed(Key::F5),
-                i.key_down(Key::P) || i.key_down(Key::F6),
-                i.key_pressed(Key::F7),
-                i.key_pressed(Key::F8),
+                i.key_pressed(sc.get(ShortcutAction::ToggleKeyboard)),
+                i.key_pressed(sc.get(ShortcutAction::PlayA)),
+                i.key_down(sc.get(ShortcutAction::CueA)),
+                i.key_pressed(sc.get(ShortcutAction::SetCueA)),
+                i.key_pressed(sc.get(ShortcutAction::Loop4A)),
+                i.key_pressed(sc.get(ShortcutAction::PlayB)),
+                i.key_down(sc.get(ShortcutAction::CueB)),
+                i.key_pressed(sc.get(ShortcutAction::SetCueB)),
+                i.key_pressed(sc.get(ShortcutAction::Loop4B)),
                 hc,
                 pads,
-                i.key_pressed(Key::Escape),
-                i.key_pressed(Key::ArrowLeft),
-                i.key_pressed(Key::ArrowRight),
-                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(sc.get(ShortcutAction::StopPads)),
+                i.key_pressed(sc.get(ShortcutAction::XfLeft)),
+                i.key_pressed(sc.get(ShortcutAction::XfRight)),
+                i.key_pressed(sc.get(ShortcutAction::XfCenter)),
                 i.modifiers.shift,
             )
         });
@@ -740,13 +1209,13 @@ impl DjApp {
         let peak_master = self.engine.telemetry().peak_master();
 
         egui::TopBottomPanel::top("top_bar")
-            .exact_height(38.0)
+            .exact_height(44.0)
             .frame(egui::Frame::none().fill(BG_DARK).inner_margin(egui::Margin::symmetric(10.0, 6.0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         egui::RichText::new("RustDJ")
-                            .size(16.0)
+                            .size(18.0)
                             .strong()
                             .color(DECK_A_COLOR),
                     );
@@ -758,7 +1227,7 @@ impl DjApp {
                                 "{} | {} Hz | {} ch",
                                 info.name, info.sample_rate, info.channels
                             ))
-                            .size(11.5)
+                            .size(12.0)
                             .color(Color32::from_rgb(160, 210, 165)),
                         );
                     } else {
@@ -768,7 +1237,7 @@ impl DjApp {
                             .unwrap_or("Offline audio mode");
                         ui.label(
                             egui::RichText::new(format!("Audio offline: {msg}"))
-                                .size(11.5)
+                                .size(12.0)
                                 .color(Color32::from_rgb(245, 185, 70)),
                         );
                     }
@@ -778,11 +1247,12 @@ impl DjApp {
                     let route_label = if split_active {
                         "Split Mono (L:Mst R:Cue)"
                     } else {
-                        "Stereo Master"
+                        "Stereo"
                     };
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new(route_label).size(11.0))
+                            egui::Button::new(egui::RichText::new(route_label).size(12.5))
+                                .min_size(Vec2::new(66.0, 30.0))
                                 .fill(if split_active {
                                     Color32::from_rgb(45, 120, 170)
                                 } else {
@@ -802,7 +1272,7 @@ impl DjApp {
                     }
 
                     if split_active {
-                        ui.label(egui::RichText::new("CUE/MST").size(10.5));
+                        ui.label(egui::RichText::new("CUE/MST").size(11.5));
                         let mix_resp = ui.add(
                             egui::Slider::new(&mut self.cue_mix, 0.0..=1.0).show_value(false),
                         );
@@ -814,24 +1284,50 @@ impl DjApp {
                         }
                     }
 
+                    let kb_hint = self.shortcuts.label(ShortcutAction::ToggleKeyboard);
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("Teclado [Tab]").size(11.0))
-                                .fill(if self.show_shortcuts_window {
-                                    DECK_A_COLOR.gamma_multiply(0.75)
-                                } else {
-                                    Color32::from_rgb(42, 46, 56)
-                                }),
+                            egui::Button::new(
+                                egui::RichText::new(format!("Teclado [{kb_hint}]")).size(12.5),
+                            )
+                            .min_size(Vec2::new(98.0, 30.0))
+                            .fill(if self.show_shortcuts_window {
+                                DECK_A_COLOR.gamma_multiply(0.75)
+                            } else {
+                                Color32::from_rgb(42, 46, 56)
+                            }),
                         )
                         .clicked()
                     {
                         self.show_shortcuts_window = !self.show_shortcuts_window;
                     }
 
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("? GUÍA")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Color32::BLACK),
+                            )
+                            .min_size(Vec2::new(72.0, 30.0))
+                            .fill(if self.show_guide_window {
+                                Color32::from_rgb(255, 200, 75)
+                            } else {
+                                CUE_COLOR
+                            }),
+                        )
+                        .on_hover_text("Abrir la guía paso a paso de uso")
+                        .clicked()
+                    {
+                        self.show_guide_window = !self.show_guide_window;
+                    }
+
                     let ext_running = self.external.is_running();
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("Externo").size(11.0))
+                            egui::Button::new(egui::RichText::new("Externo").size(12.0))
+                                .min_size(Vec2::new(66.0, 30.0))
                                 .fill(if ext_running {
                                     Color32::from_rgb(45, 155, 85)
                                 } else if self.show_external_window {
@@ -848,7 +1344,8 @@ impl DjApp {
                     let midi_connected = self.midi.connected_port.is_some();
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("MIDI").size(11.0))
+                            egui::Button::new(egui::RichText::new("MIDI").size(12.0))
+                                .min_size(Vec2::new(52.0, 30.0))
                                 .fill(if midi_connected {
                                     Color32::from_rgb(45, 155, 85)
                                 } else if self.show_midi_window {
@@ -864,7 +1361,8 @@ impl DjApp {
 
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("AUTOMIX").size(10.5))
+                            egui::Button::new(egui::RichText::new("AUTOMIX").size(12.0))
+                                .min_size(Vec2::new(76.0, 30.0))
                                 .fill(if self.automix.enabled {
                                     Color32::from_rgb(45, 155, 85)
                                 } else if self.show_automix_window {
@@ -880,7 +1378,8 @@ impl DjApp {
 
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("AUTO-GAIN").size(10.5))
+                            egui::Button::new(egui::RichText::new("AUTO-GAIN").size(12.0))
+                                .min_size(Vec2::new(84.0, 30.0))
                                 .fill(if self.auto_gain_enabled {
                                     Color32::from_rgb(45, 125, 175)
                                 } else {
@@ -905,14 +1404,15 @@ impl DjApp {
                         .add(
                             egui::Button::new(
                                 egui::RichText::new(rec_label)
-                                    .size(10.5)
+                                    .size(12.5)
                                     .strong()
                                     .color(Color32::WHITE),
                             )
+                            .min_size(Vec2::new(56.0, 30.0))
                             .fill(if is_rec {
                                 Color32::from_rgb(205, 45, 45)
                             } else {
-                                Color32::from_rgb(80, 42, 46)
+                                Color32::from_rgb(95, 42, 46)
                             }),
                         )
                         .on_hover_text("Record Master output to 16-bit Stereo WAV")
@@ -1170,11 +1670,12 @@ impl DjApp {
                                         .add(
                                             egui::Button::new(
                                                 egui::RichText::new("A")
+                                                    .size(13.0)
                                                     .strong()
                                                     .color(Color32::WHITE),
                                             )
                                             .fill(DECK_A_COLOR.gamma_multiply(0.75))
-                                            .min_size(Vec2::new(22.0, 20.0)),
+                                            .min_size(Vec2::new(30.0, 26.0)),
                                         )
                                         .clicked()
                                     {
@@ -1186,11 +1687,12 @@ impl DjApp {
                                         .add(
                                             egui::Button::new(
                                                 egui::RichText::new("B")
+                                                    .size(13.0)
                                                     .strong()
                                                     .color(Color32::WHITE),
                                             )
                                             .fill(DECK_B_COLOR.gamma_multiply(0.75))
-                                            .min_size(Vec2::new(22.0, 20.0)),
+                                            .min_size(Vec2::new(30.0, 26.0)),
                                         )
                                         .clicked()
                                     {
@@ -1202,12 +1704,12 @@ impl DjApp {
                                         .add(
                                             egui::Button::new(
                                                 egui::RichText::new("+S")
-                                                    .size(10.5)
+                                                    .size(12.0)
                                                     .strong()
                                                     .color(Color32::BLACK),
                                             )
                                             .fill(CUE_COLOR.gamma_multiply(0.85))
-                                            .min_size(Vec2::new(26.0, 20.0)),
+                                            .min_size(Vec2::new(34.0, 26.0)),
                                         )
                                         .on_hover_text("Load sound into selected Sampler Pad")
                                         .clicked()
@@ -1222,12 +1724,12 @@ impl DjApp {
                                         .add(
                                             egui::Button::new(
                                                 egui::RichText::new("+Q")
-                                                    .size(10.5)
+                                                    .size(12.0)
                                                     .strong()
                                                     .color(Color32::WHITE),
                                             )
                                             .fill(Color32::from_rgb(80, 95, 130))
-                                            .min_size(Vec2::new(26.0, 20.0)),
+                                            .min_size(Vec2::new(34.0, 26.0)),
                                         )
                                         .on_hover_text("Add track to Automix queue")
                                         .clicked()
@@ -1238,14 +1740,15 @@ impl DjApp {
                                     if self.library.is_played(&entry.path) {
                                         ui.label(
                                             egui::RichText::new("✓")
+                                                .size(14.0)
                                                 .strong()
                                                 .color(Color32::from_rgb(75, 220, 110)),
                                         );
                                     } else {
-                                        ui.add_space(14.0);
+                                        ui.add_space(16.0);
                                     }
 
-                                    ui.label(&entry.name);
+                                    ui.label(egui::RichText::new(&entry.name).size(13.0));
                                 }
                             });
                         }
@@ -1268,26 +1771,29 @@ impl DjApp {
         let mut load_pad_req: Option<(usize, PathBuf)> = None;
 
         egui::TopBottomPanel::bottom("sampler_strip")
-            .exact_height(40.0)
-            .frame(egui::Frame::none().fill(Color32::from_rgb(22, 25, 33)).inner_margin(egui::Margin::symmetric(8.0, 5.0)))
+            .exact_height(48.0)
+            .frame(egui::Frame::none().fill(Color32::from_rgb(22, 25, 33)).inner_margin(egui::Margin::symmetric(8.0, 6.0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         egui::RichText::new("JINGLES")
                             .strong()
-                            .size(11.0)
+                            .size(12.5)
                             .color(CUE_COLOR),
                     );
 
                     for slot in 0..NUM_SAMPLER_PADS {
+                        let key_lbl = ShortcutAction::pad(slot)
+                            .map(|a| self.shortcuts.label(a))
+                            .unwrap_or("?");
                         let label = format!(
                             "{}: {} [{}]",
                             slot + 1,
                             self.sampler_labels[slot],
-                            PAD_KEY_HINTS[slot]
+                            key_lbl
                         );
-                        let btn = egui::Button::new(egui::RichText::new(label).size(10.5))
-                            .min_size(Vec2::new(82.0, 24.0))
+                        let btn = egui::Button::new(egui::RichText::new(label).size(12.0))
+                            .min_size(Vec2::new(92.0, 32.0))
                             .fill(Color32::from_rgb(44, 49, 62));
                         let resp = ui
                             .add(btn)
@@ -1306,8 +1812,8 @@ impl DjApp {
 
                         if ui
                             .add(
-                                egui::Button::new(egui::RichText::new("+").size(10.5).strong())
-                                    .min_size(Vec2::new(18.0, 24.0))
+                                egui::Button::new(egui::RichText::new("+").size(13.0).strong())
+                                    .min_size(Vec2::new(26.0, 32.0))
                                     .fill(Color32::from_rgb(56, 64, 82)),
                             )
                             .on_hover_text("Subir audio/jingle propio a este pad")
@@ -1325,9 +1831,9 @@ impl DjApp {
 
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("STOP").size(10.5).strong())
+                            egui::Button::new(egui::RichText::new("STOP").size(12.5).strong())
                                 .fill(Color32::from_rgb(175, 55, 55))
-                                .min_size(Vec2::new(42.0, 24.0)),
+                                .min_size(Vec2::new(56.0, 32.0)),
                         )
                         .clicked()
                     {
@@ -1633,11 +2139,11 @@ impl DjApp {
                                     egui::Button::new(
                                         egui::RichText::new(play_text)
                                             .strong()
-                                            .size(12.5)
+                                            .size(15.0)
                                             .color(Color32::WHITE),
                                     )
                                     .fill(play_fill)
-                                    .min_size(Vec2::new(62.0, 30.0)),
+                                    .min_size(Vec2::new(82.0, 38.0)),
                                 )
                                 .clicked()
                             {
@@ -1648,11 +2154,11 @@ impl DjApp {
                                 egui::Button::new(
                                     egui::RichText::new("CUE")
                                         .strong()
-                                        .size(12.5)
+                                        .size(15.0)
                                         .color(Color32::BLACK),
                                 )
                                 .fill(CUE_COLOR)
-                                .min_size(Vec2::new(54.0, 30.0))
+                                .min_size(Vec2::new(68.0, 38.0))
                                 .sense(Sense::click_and_drag()),
                             );
                             let btn_down = cue_resp.is_pointer_button_down_on();
@@ -1670,8 +2176,10 @@ impl DjApp {
 
                             if ui
                                 .add(
-                                    egui::Button::new(egui::RichText::new("SET CUE").size(11.0))
-                                        .min_size(Vec2::new(56.0, 30.0)),
+                                    egui::Button::new(
+                                        egui::RichText::new("SET CUE").size(12.5).strong(),
+                                    )
+                                    .min_size(Vec2::new(76.0, 38.0)),
                                 )
                                 .clicked()
                             {
@@ -1680,17 +2188,17 @@ impl DjApp {
                             }
                         });
 
-                        ui.add_space(4.0);
+                        ui.add_space(5.0);
 
                         ui.horizontal(|ui| {
                             let neg_resp = ui.add(
-                                egui::Button::new(egui::RichText::new("BEND -").size(11.0))
-                                    .min_size(Vec2::new(52.0, 24.0))
+                                egui::Button::new(egui::RichText::new("BEND -").size(12.0))
+                                    .min_size(Vec2::new(60.0, 30.0))
                                     .sense(Sense::click_and_drag()),
                             );
                             let pos_resp = ui.add(
-                                egui::Button::new(egui::RichText::new("BEND +").size(11.0))
-                                    .min_size(Vec2::new(52.0, 24.0))
+                                egui::Button::new(egui::RichText::new("BEND +").size(12.0))
+                                    .min_size(Vec2::new(60.0, 30.0))
                                     .sense(Sense::click_and_drag()),
                             );
 
@@ -1711,8 +2219,8 @@ impl DjApp {
 
                             if ui
                                 .add(
-                                    egui::Button::new(egui::RichText::new("0%").size(11.0))
-                                        .min_size(Vec2::new(30.0, 24.0)),
+                                    egui::Button::new(egui::RichText::new("0%").size(12.0))
+                                        .min_size(Vec2::new(38.0, 30.0)),
                                 )
                                 .clicked()
                             {
@@ -1726,9 +2234,9 @@ impl DjApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new(state.pitch_range.label()).size(10.5),
+                                        egui::RichText::new(state.pitch_range.label()).size(11.5),
                                     )
-                                    .min_size(Vec2::new(40.0, 24.0)),
+                                    .min_size(Vec2::new(48.0, 30.0)),
                                 )
                                 .clicked()
                             {
@@ -1744,14 +2252,14 @@ impl DjApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new("MT").size(10.5).strong(),
+                                        egui::RichText::new("MT").size(12.0).strong(),
                                     )
                                     .fill(if state.keylock {
                                         Color32::from_rgb(45, 145, 185)
                                     } else {
                                         Color32::from_rgb(42, 46, 56)
                                     })
-                                    .min_size(Vec2::new(30.0, 24.0)),
+                                    .min_size(Vec2::new(38.0, 30.0)),
                                 )
                                 .on_hover_text("Master Tempo (Keylock) — preserve vocal pitch")
                                 .clicked()
@@ -1766,10 +2274,10 @@ impl DjApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new("SYNC").size(10.0).strong(),
+                                        egui::RichText::new("SYNC").size(12.0).strong(),
                                     )
                                     .fill(Color32::from_rgb(52, 62, 82))
-                                    .min_size(Vec2::new(40.0, 24.0)),
+                                    .min_size(Vec2::new(50.0, 30.0)),
                                 )
                                 .on_hover_text("Match BPM with opposite deck (octave-aware)")
                                 .clicked()
@@ -1846,12 +2354,12 @@ impl DjApp {
                             .add(
                                 egui::Button::new(
                                     egui::RichText::new(format!("{}", slot + 1))
-                                        .size(10.5)
+                                        .size(12.5)
                                         .strong()
                                         .color(text_color),
                                 )
                                 .fill(fill)
-                                .min_size(Vec2::new(24.0, 20.0)),
+                                .min_size(Vec2::new(32.0, 28.0)),
                             )
                             .on_hover_text("Left-click: Set/Jump | Right-click: Clear");
                         if resp.clicked() {
@@ -1870,12 +2378,12 @@ impl DjApp {
 
                 // BPM-quantized Auto-Loops
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("LOOP").size(10.0).color(Color32::GRAY));
+                    ui.label(egui::RichText::new("LOOP").size(11.0).color(Color32::GRAY));
                     for (lbl, beats) in [("1", 1.0f32), ("2", 2.0), ("4", 4.0), ("8", 8.0)] {
                         if ui
                             .add(
-                                egui::Button::new(egui::RichText::new(lbl).size(10.5))
-                                    .min_size(Vec2::new(24.0, 20.0)),
+                                egui::Button::new(egui::RichText::new(lbl).size(12.0))
+                                    .min_size(Vec2::new(32.0, 28.0)),
                             )
                             .clicked()
                         {
@@ -1884,8 +2392,8 @@ impl DjApp {
                     }
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("/2").size(10.5))
-                                .min_size(Vec2::new(24.0, 20.0)),
+                            egui::Button::new(egui::RichText::new("/2").size(12.0))
+                                .min_size(Vec2::new(32.0, 28.0)),
                         )
                         .clicked()
                     {
@@ -1893,8 +2401,8 @@ impl DjApp {
                     }
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("x2").size(10.5))
-                                .min_size(Vec2::new(24.0, 20.0)),
+                            egui::Button::new(egui::RichText::new("x2").size(12.0))
+                                .min_size(Vec2::new(32.0, 28.0)),
                         )
                         .clicked()
                     {
@@ -1902,13 +2410,13 @@ impl DjApp {
                     }
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("EXIT").size(10.0).strong())
+                            egui::Button::new(egui::RichText::new("EXIT").size(11.5).strong())
                                 .fill(if loop_st.active {
                                     Color32::from_rgb(55, 175, 95)
                                 } else {
                                     Color32::from_rgb(38, 42, 52)
                                 })
-                                .min_size(Vec2::new(36.0, 20.0)),
+                                .min_size(Vec2::new(48.0, 28.0)),
                         )
                         .clicked()
                     {
@@ -1920,7 +2428,7 @@ impl DjApp {
 
                 // BPM-synced Deck FX + momentary Vinyl Brake
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("FX").size(10.0).color(Color32::GRAY));
+                    ui.label(egui::RichText::new("FX").size(11.0).color(Color32::GRAY));
                     let mut fx_changed = false;
                     for (lbl, kind) in [
                         ("OFF", FxKind::Off),
@@ -1931,13 +2439,13 @@ impl DjApp {
                         let active = state.fx_kind == kind;
                         if ui
                             .add(
-                                egui::Button::new(egui::RichText::new(lbl).size(10.0).strong())
+                                egui::Button::new(egui::RichText::new(lbl).size(11.5).strong())
                                     .fill(if active && kind != FxKind::Off {
                                         color.gamma_multiply(0.85)
                                     } else {
                                         Color32::from_rgb(38, 42, 52)
                                     })
-                                    .min_size(Vec2::new(34.0, 20.0)),
+                                    .min_size(Vec2::new(44.0, 28.0)),
                             )
                             .clicked()
                         {
@@ -1965,13 +2473,13 @@ impl DjApp {
                     }
 
                     let brake_resp = ui.add(
-                        egui::Button::new(egui::RichText::new("BRAKE").size(10.0).strong())
+                        egui::Button::new(egui::RichText::new("BRAKE").size(11.5).strong())
                             .fill(if state.brake_held {
                                 Color32::from_rgb(205, 70, 55)
                             } else {
                                 Color32::from_rgb(48, 42, 46)
                             })
-                            .min_size(Vec2::new(46.0, 20.0))
+                            .min_size(Vec2::new(56.0, 28.0))
                             .sense(Sense::click_and_drag()),
                     );
                     let brake_down = brake_resp.is_pointer_button_down_on();
@@ -1993,14 +2501,14 @@ impl DjApp {
                     let stems_resp = ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new(stems_label).size(10.0).strong(),
+                                egui::RichText::new(stems_label).size(11.5).strong(),
                             )
                             .fill(if state.ai_stems_active {
                                 Color32::from_rgb(135, 70, 200)
                             } else {
                                 Color32::from_rgb(48, 44, 62)
                             })
-                            .min_size(Vec2::new(48.0, 20.0)),
+                            .min_size(Vec2::new(58.0, 28.0)),
                         )
                         .on_hover_text(
                             "Left-click: Load cached/Demucs AI stems | Right-click: Pick vocals+inst files",
@@ -2070,13 +2578,13 @@ impl DjApp {
                 ui.label(egui::RichText::new(title).size(11.0).color(color));
                 if ui
                     .add(
-                        egui::Button::new(egui::RichText::new("PFL").size(10.0).strong())
+                        egui::Button::new(egui::RichText::new("PFL").size(11.5).strong())
                             .fill(if state.pfl {
                                 color
                             } else {
                                 Color32::from_rgb(40, 44, 54)
                             })
-                            .min_size(Vec2::new(30.0, 16.0)),
+                            .min_size(Vec2::new(40.0, 24.0)),
                     )
                     .clicked()
                 {
@@ -2149,13 +2657,13 @@ impl DjApp {
                 let inst_active = state.inst > 0.8 && state.vocal < 0.15;
                 if ui
                     .add(
-                        egui::Button::new(egui::RichText::new("ACAP").size(9.0))
+                        egui::Button::new(egui::RichText::new("ACAP").size(10.5).strong())
                             .fill(if acap_active {
                                 Color32::from_rgb(45, 130, 185)
                             } else {
                                 Color32::from_rgb(40, 44, 54)
                             })
-                            .min_size(Vec2::new(34.0, 16.0)),
+                            .min_size(Vec2::new(44.0, 24.0)),
                     )
                     .clicked()
                 {
@@ -2165,13 +2673,13 @@ impl DjApp {
                 }
                 if ui
                     .add(
-                        egui::Button::new(egui::RichText::new("INST").size(9.0))
+                        egui::Button::new(egui::RichText::new("INST").size(10.5).strong())
                             .fill(if inst_active {
                                 Color32::from_rgb(175, 115, 45)
                             } else {
                                 Color32::from_rgb(40, 44, 54)
                             })
-                            .min_size(Vec2::new(34.0, 16.0)),
+                            .min_size(Vec2::new(44.0, 24.0)),
                     )
                     .clicked()
                 {
@@ -2181,8 +2689,8 @@ impl DjApp {
                 }
                 if ui
                     .add(
-                        egui::Button::new(egui::RichText::new("FULL").size(9.0))
-                            .min_size(Vec2::new(32.0, 16.0)),
+                        egui::Button::new(egui::RichText::new("FULL").size(10.5).strong())
+                            .min_size(Vec2::new(42.0, 24.0)),
                     )
                     .clicked()
                 {
@@ -2300,8 +2808,8 @@ impl DjApp {
                     };
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new(curve_lbl).size(10.0))
-                                .min_size(Vec2::new(48.0, 16.0)),
+                            egui::Button::new(egui::RichText::new(curve_lbl).size(11.5).strong())
+                                .min_size(Vec2::new(64.0, 24.0)),
                         )
                         .clicked()
                     {
@@ -2329,122 +2837,553 @@ impl DjApp {
             });
     }
 
+    fn render_shortcut_row(
+        ui: &mut egui::Ui,
+        shortcuts: &ShortcutMap,
+        listening: &mut Option<ShortcutAction>,
+        action: ShortcutAction,
+        btn_label: &str,
+        accent: Color32,
+    ) -> bool {
+        let is_listening = *listening == Some(action);
+        let mut triggered = false;
+        ui.horizontal(|ui| {
+            let key_text = if is_listening {
+                "Presioná una tecla...".to_string()
+            } else {
+                format!("[ {} ]", shortcuts.label(action))
+            };
+            let key_fill = if is_listening {
+                Color32::from_rgb(215, 130, 30)
+            } else {
+                Color32::from_rgb(56, 62, 78)
+            };
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(key_text)
+                            .size(13.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(key_fill)
+                    .min_size(Vec2::new(72.0, 30.0)),
+                )
+                .on_hover_text("Hacé clic aquí para cambiar esta tecla")
+                .clicked()
+            {
+                *listening = if is_listening { None } else { Some(action) };
+            }
+
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(btn_label)
+                            .size(13.0)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(accent)
+                    .min_size(Vec2::new(150.0, 30.0)),
+                )
+                .clicked()
+            {
+                triggered = true;
+            }
+        });
+        triggered
+    }
+
     fn render_floating_shortcuts(&mut self, ctx: &egui::Context) {
         if !self.show_shortcuts_window {
+            self.listening_shortcut = None;
             return;
         }
         let mut open = self.show_shortcuts_window;
-        egui::Window::new("Teclado Rapido (VDJ)")
+        let mut reset_defaults = false;
+
+        egui::Window::new("Teclado Rápido (Clic en la tecla para cambiarla)")
             .open(&mut open)
             .collapsible(true)
-            .resizable(false)
+            .resizable(true)
+            .default_width(620.0)
             .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new("Tocá cualquier botón o usá el teclado (desactivado al escribir en Filter):")
-                        .size(11.0)
-                        .color(Color32::GRAY),
+                    egui::RichText::new(
+                        "Para cambiar una tecla: hacé clic en su recuadro (por ejemplo [ F1 ]) y después presioná la nueva tecla en tu teclado.",
+                    )
+                    .size(13.5)
+                    .color(Color32::from_rgb(220, 228, 240)),
                 );
-                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Hacé clic en el nombre de la función para probarla con el mouse. Los cambios se guardan solos.",
+                    )
+                    .size(12.0)
+                    .color(Color32::LIGHT_GRAY),
+                );
 
-                ui.columns(2, |cols| {
-                    cols[0].vertical(|ui| {
-                        ui.label(egui::RichText::new("DECK A").strong().color(DECK_A_COLOR));
-                        if ui.button("[F1 / Q] Play / Pause A").clicked() {
-                            let _ = self.engine.send(AudioCommand::TogglePlay(DeckId::A));
-                        }
-                        if ui.button("[F2 / W] Cue Preview A").clicked() {
-                            let _ = self.engine.send(AudioCommand::CuePress(DeckId::A));
-                            let _ = self.engine.send(AudioCommand::CueRelease(DeckId::A));
-                        }
-                        if ui.button("[F3] Set Cue A").clicked() {
-                            let _ = self.engine.send(AudioCommand::SetCueHere(DeckId::A));
-                        }
-                        if ui.button("[F4] Loop 4 Beats A").clicked() {
-                            let _ = self.engine.send(AudioCommand::SetAutoLoop {
-                                deck: DeckId::A,
-                                beats: 4.0,
+                if let Some(target) = self.listening_shortcut {
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(130, 80, 20))
+                        .rounding(6.0)
+                        .inner_margin(egui::Margin::same(8.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Esperando tecla nueva para: {}  (Esc para cancelar)",
+                                        target.display_name()
+                                    ))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Cancelar").size(12.5).strong(),
+                                        )
+                                        .min_size(Vec2::new(80.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.listening_shortcut = None;
+                                }
                             });
-                        }
-                        ui.horizontal(|ui| {
-                            for slot in 0..4 {
-                                if ui.button(format!("[{}] HC{}", slot + 1, slot + 1)).clicked() {
-                                    let _ = self.engine.send(AudioCommand::HotCueTrigger {
+                        });
+                }
+
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height(460.0)
+                    .show(ui, |ui| {
+                        ui.columns(2, |cols| {
+                            cols[0].vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new("DECK A (Izquierda)")
+                                        .size(14.5)
+                                        .strong()
+                                        .color(DECK_A_COLOR),
+                                );
+                                ui.add_space(4.0);
+                                let accent_a = DECK_A_COLOR.gamma_multiply(0.45);
+                                if Self::render_shortcut_row(
+                                    ui,
+                                    &self.shortcuts,
+                                    &mut self.listening_shortcut,
+                                    ShortcutAction::PlayA,
+                                    "Play / Pausa A",
+                                    accent_a,
+                                ) {
+                                    let _ = self.engine.send(AudioCommand::TogglePlay(DeckId::A));
+                                }
+                                if Self::render_shortcut_row(
+                                    ui,
+                                    &self.shortcuts,
+                                    &mut self.listening_shortcut,
+                                    ShortcutAction::CueA,
+                                    "Cue A (Volver)",
+                                    accent_a,
+                                ) {
+                                    let _ = self.engine.send(AudioCommand::CuePress(DeckId::A));
+                                    let _ = self.engine.send(AudioCommand::CueRelease(DeckId::A));
+                                }
+                                if Self::render_shortcut_row(
+                                    ui,
+                                    &self.shortcuts,
+                                    &mut self.listening_shortcut,
+                                    ShortcutAction::SetCueA,
+                                    "Marcar Cue A",
+                                    accent_a,
+                                ) {
+                                    let _ = self.engine.send(AudioCommand::SetCueHere(DeckId::A));
+                                }
+                                if Self::render_shortcut_row(
+                                    ui,
+                                    &self.shortcuts,
+                                    &mut self.listening_shortcut,
+                                    ShortcutAction::Loop4A,
+                                    "Loop 4 tiempos A",
+                                    accent_a,
+                                ) {
+                                    let _ = self.engine.send(AudioCommand::SetAutoLoop {
                                         deck: DeckId::A,
-                                        slot,
+                                        beats: 4.0,
                                     });
                                 }
-                            }
-                        });
-                    });
-
-                    cols[1].vertical(|ui| {
-                        ui.label(egui::RichText::new("DECK B").strong().color(DECK_B_COLOR));
-                        if ui.button("[F5 / O] Play / Pause B").clicked() {
-                            let _ = self.engine.send(AudioCommand::TogglePlay(DeckId::B));
-                        }
-                        if ui.button("[F6 / P] Cue Preview B").clicked() {
-                            let _ = self.engine.send(AudioCommand::CuePress(DeckId::B));
-                            let _ = self.engine.send(AudioCommand::CueRelease(DeckId::B));
-                        }
-                        if ui.button("[F7] Set Cue B").clicked() {
-                            let _ = self.engine.send(AudioCommand::SetCueHere(DeckId::B));
-                        }
-                        if ui.button("[F8] Loop 4 Beats B").clicked() {
-                            let _ = self.engine.send(AudioCommand::SetAutoLoop {
-                                deck: DeckId::B,
-                                beats: 4.0,
+                                for slot in 0..4 {
+                                    if let Some(act) = ShortcutAction::hot_cue(DeckId::A, slot) {
+                                        if Self::render_shortcut_row(
+                                            ui,
+                                            &self.shortcuts,
+                                            &mut self.listening_shortcut,
+                                            act,
+                                            &format!("Punto rápido {} (A)", slot + 1),
+                                            Color32::from_rgb(44, 52, 68),
+                                        ) {
+                                            let _ = self.engine.send(AudioCommand::HotCueTrigger {
+                                                deck: DeckId::A,
+                                                slot,
+                                            });
+                                        }
+                                    }
+                                }
                             });
-                        }
-                        ui.horizontal(|ui| {
-                            for slot in 0..4 {
-                                if ui.button(format!("[{}] HC{}", slot + 5, slot + 1)).clicked() {
-                                    let _ = self.engine.send(AudioCommand::HotCueTrigger {
+
+                            cols[1].vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new("DECK B (Derecha)")
+                                        .size(14.5)
+                                        .strong()
+                                        .color(DECK_B_COLOR),
+                                );
+                                ui.add_space(4.0);
+                                let accent_b = DECK_B_COLOR.gamma_multiply(0.45);
+                                if Self::render_shortcut_row(
+                                    ui,
+                                    &self.shortcuts,
+                                    &mut self.listening_shortcut,
+                                    ShortcutAction::PlayB,
+                                    "Play / Pausa B",
+                                    accent_b,
+                                ) {
+                                    let _ = self.engine.send(AudioCommand::TogglePlay(DeckId::B));
+                                }
+                                if Self::render_shortcut_row(
+                                    ui,
+                                    &self.shortcuts,
+                                    &mut self.listening_shortcut,
+                                    ShortcutAction::CueB,
+                                    "Cue B (Volver)",
+                                    accent_b,
+                                ) {
+                                    let _ = self.engine.send(AudioCommand::CuePress(DeckId::B));
+                                    let _ = self.engine.send(AudioCommand::CueRelease(DeckId::B));
+                                }
+                                if Self::render_shortcut_row(
+                                    ui,
+                                    &self.shortcuts,
+                                    &mut self.listening_shortcut,
+                                    ShortcutAction::SetCueB,
+                                    "Marcar Cue B",
+                                    accent_b,
+                                ) {
+                                    let _ = self.engine.send(AudioCommand::SetCueHere(DeckId::B));
+                                }
+                                if Self::render_shortcut_row(
+                                    ui,
+                                    &self.shortcuts,
+                                    &mut self.listening_shortcut,
+                                    ShortcutAction::Loop4B,
+                                    "Loop 4 tiempos B",
+                                    accent_b,
+                                ) {
+                                    let _ = self.engine.send(AudioCommand::SetAutoLoop {
                                         deck: DeckId::B,
-                                        slot,
+                                        beats: 4.0,
                                     });
+                                }
+                                for slot in 0..4 {
+                                    if let Some(act) = ShortcutAction::hot_cue(DeckId::B, slot) {
+                                        if Self::render_shortcut_row(
+                                            ui,
+                                            &self.shortcuts,
+                                            &mut self.listening_shortcut,
+                                            act,
+                                            &format!("Punto rápido {} (B)", slot + 1),
+                                            Color32::from_rgb(44, 52, 68),
+                                        ) {
+                                            let _ = self.engine.send(AudioCommand::HotCueTrigger {
+                                                deck: DeckId::B,
+                                                slot,
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("JINGLES / EFECTOS DE SONIDO")
+                                .size(14.0)
+                                .strong()
+                                .color(CUE_COLOR),
+                        );
+                        ui.add_space(4.0);
+                        ui.columns(2, |cols| {
+                            for slot in 0..NUM_SAMPLER_PADS {
+                                let col_idx = if slot < 4 { 0 } else { 1 };
+                                if let Some(act) = ShortcutAction::pad(slot) {
+                                    let lbl = format!("Pad {}: {}", slot + 1, self.sampler_labels[slot]);
+                                    if Self::render_shortcut_row(
+                                        &mut cols[col_idx],
+                                        &self.shortcuts,
+                                        &mut self.listening_shortcut,
+                                        act,
+                                        &lbl,
+                                        Color32::from_rgb(56, 52, 42),
+                                    ) {
+                                        let _ = self.engine.send(AudioCommand::SamplerTrigger(slot));
+                                    }
                                 }
                             }
                         });
-                    });
-                });
 
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("MEZCLADOR Y VENTANA")
+                                .size(14.0)
+                                .strong()
+                                .color(Color32::from_rgb(150, 210, 255)),
+                        );
+                        ui.add_space(4.0);
+                        ui.columns(2, |cols| {
+                            if Self::render_shortcut_row(
+                                &mut cols[0],
+                                &self.shortcuts,
+                                &mut self.listening_shortcut,
+                                ShortcutAction::StopPads,
+                                "Frenar Jingles",
+                                Color32::from_rgb(135, 45, 45),
+                            ) {
+                                let _ = self.engine.send(AudioCommand::SamplerStopAll);
+                            }
+                            if Self::render_shortcut_row(
+                                &mut cols[0],
+                                &self.shortcuts,
+                                &mut self.listening_shortcut,
+                                ShortcutAction::XfLeft,
+                                "Crossfader Izquierda",
+                                Color32::from_rgb(44, 52, 68),
+                            ) {
+                                self.crossfader = (self.crossfader - 0.2).clamp(-1.0, 1.0);
+                                let _ = self.engine.send(AudioCommand::SetCrossfader(self.crossfader));
+                            }
+                            if Self::render_shortcut_row(
+                                &mut cols[1],
+                                &self.shortcuts,
+                                &mut self.listening_shortcut,
+                                ShortcutAction::XfCenter,
+                                "Crossfader Centro",
+                                Color32::from_rgb(44, 52, 68),
+                            ) {
+                                self.crossfader = 0.0;
+                                let _ = self.engine.send(AudioCommand::SetCrossfader(0.0));
+                            }
+                            if Self::render_shortcut_row(
+                                &mut cols[1],
+                                &self.shortcuts,
+                                &mut self.listening_shortcut,
+                                ShortcutAction::XfRight,
+                                "Crossfader Derecha",
+                                Color32::from_rgb(44, 52, 68),
+                            ) {
+                                self.crossfader = (self.crossfader + 0.2).clamp(-1.0, 1.0);
+                                let _ = self.engine.send(AudioCommand::SetCrossfader(self.crossfader));
+                            }
+                        });
+                    });
+
+                ui.add_space(6.0);
                 ui.separator();
-                ui.label(egui::RichText::new("SAMPLER & MIXER").strong().color(CUE_COLOR));
-                ui.horizontal_wrapped(|ui| {
-                    for slot in 0..NUM_SAMPLER_PADS {
-                        let f_hint = if slot < 4 {
-                            format!(" / F{}", slot + 9)
-                        } else {
-                            String::new()
-                        };
-                        if ui
-                            .button(format!("[{}{}] {}", PAD_KEY_HINTS[slot], f_hint, self.sampler_labels[slot]))
-                            .clicked()
-                        {
-                            let _ = self.engine.send(AudioCommand::SamplerTrigger(slot));
-                        }
-                    }
-                    if ui.button("[Esc] Stop Pads").clicked() {
-                        let _ = self.engine.send(AudioCommand::SamplerStopAll);
-                    }
-                });
                 ui.horizontal(|ui| {
-                    if ui.button("[←] XF Izq").clicked() {
-                        self.crossfader = (self.crossfader - 0.2).clamp(-1.0, 1.0);
-                        let _ = self.engine.send(AudioCommand::SetCrossfader(self.crossfader));
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Restaurar teclas por defecto")
+                                    .size(13.0)
+                                    .strong(),
+                            )
+                            .min_size(Vec2::new(210.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        reset_defaults = true;
                     }
-                    if ui.button("[↓] XF Centro").clicked() {
-                        self.crossfader = 0.0;
-                        let _ = self.engine.send(AudioCommand::SetCrossfader(0.0));
-                    }
-                    if ui.button("[→] XF Der").clicked() {
-                        self.crossfader = (self.crossfader + 0.2).clamp(-1.0, 1.0);
-                        let _ = self.engine.send(AudioCommand::SetCrossfader(self.crossfader));
-                    }
-                    ui.label(egui::RichText::new("Shift+←/→: Corte rápido | Tab: Ocultar").size(10.5).color(Color32::GRAY));
+                    ui.label(
+                        egui::RichText::new("Shift + ←/→ hace corte rápido al otro plato.")
+                            .size(12.0)
+                            .color(Color32::GRAY),
+                    );
                 });
             });
+
+        if reset_defaults {
+            self.shortcuts.reset_defaults();
+            self.listening_shortcut = None;
+            self.save_config();
+        }
         self.show_shortcuts_window = open;
+    }
+
+    fn render_guide_window(&mut self, ctx: &egui::Context) {
+        if !self.show_guide_window {
+            return;
+        }
+        let mut open = self.show_guide_window;
+        egui::Window::new("Guía de Uso — RustDJ")
+            .open(&mut open)
+            .collapsible(true)
+            .resizable(true)
+            .default_width(680.0)
+            .default_height(560.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Manual paso a paso para mezclar sin complicaciones")
+                        .size(16.5)
+                        .strong()
+                        .color(CUE_COLOR),
+                );
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let section_title = |ui: &mut egui::Ui, title: &str, color: Color32| {
+                            ui.add_space(10.0);
+                            ui.label(egui::RichText::new(title).size(15.5).strong().color(color));
+                            ui.separator();
+                        };
+                        let bullet = |ui: &mut egui::Ui, text: &str| {
+                            ui.label(
+                                egui::RichText::new(format!("• {text}"))
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(232, 236, 244)),
+                            );
+                            ui.add_space(3.0);
+                        };
+
+                        section_title(ui, "1. Cómo cargar y reproducir una canción", DECK_A_COLOR);
+                        bullet(
+                            ui,
+                            "En la parte de abajo está tu Biblioteca de música. Hacé clic en 'Elegir carpeta' (o en las carpetas [DIR]) para buscar tus canciones.",
+                        );
+                        bullet(
+                            ui,
+                            "Al lado de cada canción tenés el botón azul [A] (plato izquierdo) y el botón naranja [B] (plato derecho). Hacé clic en A o B para cargarla.",
+                        );
+                        bullet(
+                            ui,
+                            "Apretá el botón grande [PLAY] del plato para arrancar o pausar la música.",
+                        );
+
+                        section_title(ui, "2. Pasar de una canción a otra (Mezclar)", Color32::from_rgb(100, 220, 145));
+                        bullet(
+                            ui,
+                            "En el centro (MIXER) tenés el deslizador horizontal CROSSFADER: hacia la izquierda suena el plato A, en el medio suenan los dos, hacia la derecha suena el plato B.",
+                        );
+                        bullet(
+                            ui,
+                            "Arriba del crossfader tenés los volúmenes individuales CH A y CH B, y arriba a la derecha el volumen general MASTER.",
+                        );
+                        bullet(
+                            ui,
+                            "Si dejás encendido AUTO-GAIN (arriba), el programa nivela solo el volumen entre temas grabados fuerte y despacio.",
+                        );
+                        bullet(
+                            ui,
+                            "Doble clic en cualquier deslizador o perilla lo vuelve al centro automáticamente.",
+                        );
+
+                        section_title(ui, "3. Igualar velocidad y cuidar la voz (SYNC y MT)", DECK_B_COLOR);
+                        bullet(
+                            ui,
+                            "SYNC iguala automáticamente el ritmo (BPM) de un plato con el otro para que los bombos coincidan.",
+                        );
+                        bullet(
+                            ui,
+                            "MT (Master Tempo) mantiene el tono natural de la voz aunque aceleres o frenes una canción.",
+                        );
+
+                        section_title(ui, "4. Ecualizador, Voz e Instrumental (Enganchados)", Color32::from_rgb(190, 140, 255));
+                        bullet(
+                            ui,
+                            "En el centro tenés HI (agudos), MID (medios) y LOW (graves) para cada plato. El botón [K] apaga esa banda de golpe.",
+                        );
+                        bullet(
+                            ui,
+                            "Más abajo tenés VOC (voz) e INS (música) con tres botones rápidos: ACAP (solo voz), INST (solo base) y FULL (normal).",
+                        );
+                        bullet(
+                            ui,
+                            "El botón STEMS en cada plato permite cargar pistas separadas de estudio (clic izquierdo busca caché/Demucs; clic derecho te deja elegir los archivos de voz e instrumental).",
+                        );
+
+                        section_title(ui, "5. Marcar puntos y repetir partes (CUE, Hot Cues y Loops)", CUE_COLOR);
+                        bullet(
+                            ui,
+                            "SET CUE guarda el punto de arranque del tema. Después, mantener apretado CUE vuelve a ese punto al instante.",
+                        );
+                        bullet(
+                            ui,
+                            "HOT CUES (1 al 8): clic izquierdo guarda un punto o salta a él; clic derecho lo borra. Se guardan solos para la próxima vez.",
+                        );
+                        bullet(
+                            ui,
+                            "LOOP (1, 2, 4, 8): repite ese pedazo en bucle sin perder el ritmo. Apretá EXIT para seguir normalmente.",
+                        );
+
+                        section_title(ui, "6. Jingles, Efectos de sonido y FX", Color32::from_rgb(255, 170, 90));
+                        bullet(
+                            ui,
+                            "En la barra JINGLES (justo arriba de la biblioteca) tenés 8 botones para disparar bocinas, drops o tus propios audios.",
+                        );
+                        bullet(
+                            ui,
+                            "Para poner tu propio sonido en cualquier botón: hacé clic en el botón [+] al lado del pad (o clic derecho sobre el pad) y elegí tu archivo MP3/WAV.",
+                        );
+                        bullet(
+                            ui,
+                            "En cada plato también tenés efectos ECHO, FLG (Flanger), REV (Reverb) y BRAKE (frenada de disco mientras lo mantenés apretado).",
+                        );
+
+                        section_title(ui, "7. Automix (Música automática)", Color32::from_rgb(100, 220, 145));
+                        bullet(
+                            ui,
+                            "En la biblioteca tocá el botón [+Q] en los temas que quieras poner en fila.",
+                        );
+                        bullet(
+                            ui,
+                            "Abrí el botón AUTOMIX arriba, elegí cuántos segundos querés que dure la mezcla y activalo. El programa cambia de tema solo.",
+                        );
+
+                        section_title(ui, "8. Grabar tu mezcla (REC)", Color32::from_rgb(235, 95, 95));
+                        bullet(
+                            ui,
+                            "Apretá el botón rojo REC arriba, elegí dónde guardar el archivo .wav y empezá a mezclar. Apretá REC de nuevo para terminar la grabación.",
+                        );
+
+                        section_title(ui, "9. Teclado rápido y cómo cambiar las teclas", DECK_A_COLOR);
+                        bullet(
+                            ui,
+                            "Apretá el botón 'Teclado' arriba (o la tecla Tab) para abrir el panel con todas las teclas rápidas.",
+                        );
+                        bullet(
+                            ui,
+                            "Para cambiar cualquier tecla a tu gusto: hacé clic en el recuadro de la tecla (ej. [ F1 ]) y luego presioná la nueva tecla en tu teclado. Se guarda automáticamente.",
+                        );
+                        bullet(
+                            ui,
+                            "Si querés volver a las teclas originales, tocá 'Restaurar teclas por defecto' abajo de esa ventana.",
+                        );
+
+                        section_title(ui, "10. Auriculares (Split Mono) y Controladora USB", Color32::from_rgb(150, 210, 255));
+                        bullet(
+                            ui,
+                            "Si usás un cable divisor estéreo a dos mono, tocá 'Stereo' arriba para cambiar a 'Split Mono': un canal va a los parlantes y el otro a tus auriculares (usando el botón PFL de cada plato).",
+                        );
+                        bullet(
+                            ui,
+                            "Si conectás una controladora DJ por USB, abrí el botón MIDI arriba para elegirla y asignar botones con 1 clic.",
+                        );
+                        ui.add_space(8.0);
+                    });
+            });
+        self.show_guide_window = open;
     }
 
     fn render_external_window(&mut self, ctx: &egui::Context) {
@@ -2762,6 +3701,7 @@ impl eframe::App for DjApp {
         self.render_booth(ctx);
 
         self.render_floating_shortcuts(ctx);
+        self.render_guide_window(ctx);
         self.render_external_window(ctx);
         self.render_midi_window(ctx);
         self.render_automix_window(ctx);
@@ -2772,5 +3712,29 @@ impl eframe::App for DjApp {
             Duration::from_millis(110)
         };
         ctx.request_repaint_after(interval);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shortcut_map_remap_and_config_roundtrip() {
+        let mut map = ShortcutMap::defaults();
+        assert_eq!(map.get(ShortcutAction::PlayA), Key::F1);
+        assert_eq!(map.label(ShortcutAction::Pad1), "Z");
+
+        map.set(ShortcutAction::PlayA, Key::Space);
+        map.set(ShortcutAction::Pad1, Key::F9);
+
+        let cfg = map.to_config();
+        assert_eq!(cfg.get("play_a").map(String::as_str), Some("Space"));
+        assert_eq!(cfg.get("pad_1").map(String::as_str), Some("F9"));
+
+        let restored = ShortcutMap::from_config(&cfg);
+        assert_eq!(restored.get(ShortcutAction::PlayA), Key::Space);
+        assert_eq!(restored.get(ShortcutAction::Pad1), Key::F9);
+        assert_eq!(restored.get(ShortcutAction::PlayB), Key::F5);
     }
 }

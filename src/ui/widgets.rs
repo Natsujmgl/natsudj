@@ -390,8 +390,8 @@ pub fn eq_band_row(
             changed = true;
         }
 
-        let kill_btn = egui::Button::new(egui::RichText::new("K").size(10.5).strong())
-            .min_size(Vec2::new(22.0, 18.0))
+        let kill_btn = egui::Button::new(egui::RichText::new("K").size(11.5).strong())
+            .min_size(Vec2::new(28.0, 24.0))
             .fill(if *killed {
                 Color32::from_rgb(200, 50, 50)
             } else {

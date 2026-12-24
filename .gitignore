@@ -2,3 +2,10 @@
 *.db
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+rustdj.cfg
+/stems/
+*.wav
+RustDJ — PRD*.md

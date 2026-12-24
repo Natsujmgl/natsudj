@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,7 @@ pub struct AppConfig {
     pub last_dir: Option<PathBuf>,
     pub sampler_paths: [Option<PathBuf>; NUM_SAMPLER_PADS],
     pub external_port: u16,
+    pub key_bindings: BTreeMap<String, String>,
 }
 
 impl Default for AppConfig {
@@ -21,6 +23,7 @@ impl Default for AppConfig {
             last_dir: None,
             sampler_paths: std::array::from_fn(|_| None),
             external_port: DEFAULT_EXTERNAL_PORT,
+            key_bindings: BTreeMap::new(),
         }
     }
 }
@@ -65,6 +68,15 @@ impl AppConfig {
             }
         }
         out.push_str(&format!("external_port={}\n", self.external_port));
+        for (action, key_name) in &self.key_bindings {
+            if !action.contains('\n')
+                && !action.contains('\r')
+                && !key_name.contains('\n')
+                && !key_name.contains('\r')
+            {
+                out.push_str(&format!("key_{action}={key_name}\n"));
+            }
+        }
         out
     }
 
@@ -91,6 +103,10 @@ impl AppConfig {
                     if port > 0 {
                         cfg.external_port = port;
                     }
+                }
+            } else if let Some(action) = key.strip_prefix("key_") {
+                if !action.is_empty() && !val.is_empty() {
+                    cfg.key_bindings.insert(action.to_string(), val.to_string());
                 }
             }
         }
@@ -143,6 +159,8 @@ mod tests {
         };
         cfg.sampler_paths[0] = Some(PathBuf::from("/sfx/airhorn.wav"));
         cfg.sampler_paths[5] = Some(PathBuf::from("/sfx/jingle.mp3"));
+        cfg.key_bindings.insert("play_a".to_string(), "Space".to_string());
+        cfg.key_bindings.insert("pad_1".to_string(), "F9".to_string());
 
         let text = cfg.serialize();
         let parsed = AppConfig::parse_str(&text);
