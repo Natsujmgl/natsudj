@@ -1,4 +1,5 @@
 pub mod automix;
+pub mod catalog;
 pub mod db;
 pub mod vdj_import;
 

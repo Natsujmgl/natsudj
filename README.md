@@ -13,6 +13,12 @@ Mezclador DJ liviano, multiplataforma y de un solo ejecutable portable escrito e
 | **Biblioteca, Automix y Control externo** | Base de datos SQLite portable (`rustdj.sqlite`), importador de solo lectura para `database.xml`, cola **Automix** con transición automática, **USB MIDI** con MIDI Learn (`midir`) y control externo OSC/UDP. |
 | **Accesibilidad y atajos** | Botones y tipografía ampliados, **Guía de uso** integrada (`? GUÍA`) y ventana **Teclado Rápido** (`Tab`) con remapeo de teclas en 1 clic guardado automáticamente. |
 
+## Biblioteca local
+
+1. En el panel inferior, usá **Choose Music Folder** para elegir tu carpeta de música. NatsuDJ la recuerda al volver a abrir el mismo ejecutable.
+2. En **Music Library**, buscá por título, artista o nombre de archivo, incluyendo los temas en subcarpetas. Si el archivo no trae etiquetas, se muestra su nombre. El escaneo no copia ni modifica los archivos.
+3. Pulsá **A** o **B** junto a un tema para cargarlo sin iniciar la reproducción. Usá **Refresh** después de agregar o quitar archivos, o **Browse** para navegar una carpeta a la vez.
+
 ## Inicio rápido
 
 ### 1. Compilar desde el código fuente

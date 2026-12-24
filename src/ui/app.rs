@@ -15,6 +15,7 @@ use crate::audio::sampler::{builtin_starter_pads, NUM_SAMPLER_PADS};
 use crate::config::AppConfig;
 use crate::external::{ExternalCommand, ExternalControlServer};
 use crate::library::automix::{AutomixAction, AutomixEngine, DeckSnapshot};
+use crate::library::catalog::Catalog;
 use crate::library::db::LibraryDb;
 use crate::library::vdj_import::{default_vdj_database_path, import_vdj_database_file};
 use crate::library::{is_supported_audio_file, LibraryBrowser};
@@ -565,6 +566,8 @@ pub struct DjApp {
     selected_pad_slot: usize,
     sampler_volume: f32,
     library: LibraryBrowser,
+    catalog: Catalog,
+    show_catalog: bool,
     db: Option<LibraryDb>,
     automix: AutomixEngine,
     midi: MidiManager,
@@ -621,6 +624,12 @@ impl DjApp {
             }
         }
 
+        let mut catalog = Catalog::default();
+        if let Some(root) = cfg.library_root {
+            catalog.set_root(root);
+        }
+        let show_catalog = catalog.root.is_some();
+
         Self {
             engine,
             loader,
@@ -638,6 +647,8 @@ impl DjApp {
             selected_pad_slot: 0,
             sampler_volume: 0.85,
             library,
+            catalog,
+            show_catalog,
             db,
             automix: AutomixEngine::new(),
             midi: MidiManager::new(&saved_midi),
@@ -669,6 +680,7 @@ impl DjApp {
     fn save_config(&mut self) {
         let cfg = AppConfig {
             last_dir: Some(self.library.current_dir.clone()),
+            library_root: self.catalog.root.clone(),
             sampler_paths: self.sampler_paths.clone(),
             external_port: self.external.port(),
             key_bindings: self.shortcuts.to_config(),
@@ -1669,21 +1681,32 @@ impl DjApp {
             .frame(egui::Frame::none().fill(PANEL_BG).inner_margin(egui::Margin::same(8.0)))
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Up").clicked() {
+                    ui.selectable_value(&mut self.show_catalog, true, "Music Library");
+                    ui.selectable_value(&mut self.show_catalog, false, "Browse");
+                    if !self.show_catalog && ui.button("Up").clicked() {
                         self.library.go_up();
                         dir_changed = true;
                     }
-                    if ui.button("Choose Folder").clicked() {
+                    if ui.button("Choose Music Folder").clicked() {
+                        let start = self.catalog.root.as_ref()
+                            .filter(|root| root.is_dir())
+                            .unwrap_or(&self.library.current_dir);
                         if let Some(folder) = rfd::FileDialog::new()
-                            .set_directory(&self.library.current_dir)
+                            .set_directory(start)
                             .pick_folder()
                         {
-                            self.library.set_dir(folder);
+                            self.library.set_dir(folder.clone());
+                            self.catalog.set_root(folder);
+                            self.show_catalog = true;
                             dir_changed = true;
                         }
                     }
                     if ui.button("Refresh").clicked() {
-                        self.library.refresh();
+                        if self.show_catalog {
+                            self.catalog.refresh();
+                        } else {
+                            self.library.refresh();
+                        }
                     }
 
                     if ui
@@ -1735,23 +1758,65 @@ impl DjApp {
                         );
                     }
 
+                    let search_hint = if self.show_catalog {
+                        "Title, artist or filename…"
+                    } else {
+                        "Filter this folder…"
+                    };
                     ui.add(
                         egui::TextEdit::singleline(&mut self.library.search_query)
-                            .hint_text("Filter tracks...")
-                            .desired_width(150.0),
+                            .hint_text(search_hint)
+                            .desired_width(170.0),
                     );
+                    if !self.library.search_query.is_empty() && ui.small_button("Clear").clicked() {
+                        self.library.search_query.clear();
+                    }
                 });
 
-                let path = self.library.current_dir.to_string_lossy();
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(path.as_ref())
-                            .size(11.5)
-                            .color(Color32::from_rgb(160, 168, 184)),
-                    ).truncate(),
-                ).on_hover_text(path.as_ref());
+                let path = if self.show_catalog {
+                    self.catalog.root.as_deref()
+                } else {
+                    Some(self.library.current_dir.as_path())
+                };
+                if let Some(path) = path {
+                    let path = path.to_string_lossy();
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(path.as_ref())
+                                .size(11.5)
+                                .color(Color32::from_rgb(160, 168, 184)),
+                        ).truncate(),
+                    ).on_hover_text(path.as_ref());
+                }
 
-                if let Some(err) = &self.library.last_error {
+                if self.show_catalog {
+                    if self.catalog.root.is_none() {
+                        ui.label("Choose your music folder to index it and its subfolders.");
+                    } else if self.catalog.is_scanning() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Scanning music folder…");
+                        });
+                    } else if let Some(err) = &self.catalog.error {
+                        ui.colored_label(DECK_B_COLOR, err);
+                    } else {
+                        let count = self.catalog.matching(&self.library.search_query).len();
+                        let total = self.catalog.tracks.len();
+                        let skipped = self.catalog.unreadable;
+                        let status = if total == 0 {
+                            "No supported audio found in this folder.".to_owned()
+                        } else if count == 0 {
+                            format!("No matches · {total} tracks indexed")
+                        } else {
+                            format!("{count} of {total} tracks")
+                        };
+                        ui.label(if skipped > 0 {
+                            format!("{status} · {skipped} unreadable entries")
+                        } else {
+                            status
+                        });
+                    }
+                } else if let Some(err) = &self.library.last_error {
                     ui.label(egui::RichText::new(err).color(DECK_B_COLOR).size(11.5));
                 }
                 if let Some(cfg_err) = &self.last_config_error {
@@ -1760,19 +1825,33 @@ impl DjApp {
 
                 ui.separator();
 
+                let folder_entries = if self.show_catalog {
+                    Vec::new()
+                } else {
+                    self.library.filtered_entries()
+                };
+                let count = if self.show_catalog { self.catalog.results().len() } else { folder_entries.len() };
+                // Render only visible rows even when the indexed folder has thousands of songs.
                 egui::ScrollArea::vertical()
+                    .id_salt(if self.show_catalog { "catalog" } else { "browse" })
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let entries = self.library.filtered_entries();
-                        for entry in entries {
+                    .show_rows(ui, 26.0, count, |ui, rows| {
+                        for idx in rows {
+                            let (path, name, is_dir) = if self.show_catalog {
+                                let track = &self.catalog.tracks[self.catalog.results()[idx]];
+                                (&track.path, track.label.as_str(), false)
+                            } else {
+                                let entry = folder_entries[idx];
+                                (&entry.path, entry.name.as_str(), entry.is_dir)
+                            };
                             ui.horizontal(|ui| {
-                                if entry.is_dir {
+                                if is_dir {
                                     if ui
-                                        .add(egui::Button::new(format!("[DIR] {}", entry.name)).truncate())
-                                        .on_hover_text(&entry.name)
+                                        .add(egui::Button::new(format!("[DIR] {name}")).min_size(Vec2::new(0.0, 26.0)).truncate())
+                                        .on_hover_text(name)
                                         .clicked()
                                     {
-                                        nav_dir = Some(entry.path.clone());
+                                        nav_dir = Some(path.clone());
                                     }
                                 } else {
                                     if ui
@@ -1789,7 +1868,7 @@ impl DjApp {
                                         .clicked()
                                     {
                                         load_req =
-                                            Some((LoadTarget::Deck(DeckId::A), entry.path.clone()));
+                                            Some((LoadTarget::Deck(DeckId::A), path.clone()));
                                     }
 
                                     if ui
@@ -1806,7 +1885,7 @@ impl DjApp {
                                         .clicked()
                                     {
                                         load_req =
-                                            Some((LoadTarget::Deck(DeckId::B), entry.path.clone()));
+                                            Some((LoadTarget::Deck(DeckId::B), path.clone()));
                                     }
 
                                     if ui
@@ -1825,7 +1904,7 @@ impl DjApp {
                                     {
                                         load_req = Some((
                                             LoadTarget::SamplerPad(self.selected_pad_slot),
-                                            entry.path.clone(),
+                                            path.clone(),
                                         ));
                                     }
 
@@ -1843,10 +1922,10 @@ impl DjApp {
                                         .on_hover_text("Add track to Automix queue")
                                         .clicked()
                                     {
-                                        self.automix.enqueue(entry.path.clone());
+                                        self.automix.enqueue(path.clone());
                                     }
 
-                                    if self.library.is_played(&entry.path) {
+                                    if self.library.is_played(path) {
                                         ui.label(
                                             egui::RichText::new("✓")
                                                 .size(14.0)
@@ -1857,8 +1936,8 @@ impl DjApp {
                                         ui.add_space(16.0);
                                     }
 
-                                    ui.add(egui::Label::new(egui::RichText::new(&entry.name).size(13.0)).truncate())
-                                        .on_hover_text(&entry.name);
+                                    ui.add(egui::Label::new(egui::RichText::new(name).size(13.0)).truncate())
+                                        .on_hover_text(path.to_string_lossy());
                                 }
                             });
                         }
@@ -3392,7 +3471,7 @@ impl DjApp {
                         section_title(ui, "1. Cómo cargar y reproducir una canción", DECK_A_COLOR);
                         bullet(
                             ui,
-                            "En la parte de abajo está tu Biblioteca de música. Hacé clic en 'Elegir carpeta' (o en las carpetas [DIR]) para buscar tus canciones.",
+                            "Abajo, hacé clic en 'Choose Music Folder'. 'Music Library' incluye subcarpetas y busca por título, artista o archivo. 'Browse' navega una carpeta a la vez.",
                         );
                         bullet(
                             ui,
@@ -3810,6 +3889,7 @@ impl eframe::App for DjApp {
 
         self.engine.collect_garbage();
         self.poll_loader();
+        self.catalog.poll();
         self.poll_stems();
         self.poll_midi();
         self.poll_external_commands();
