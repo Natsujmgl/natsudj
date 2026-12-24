@@ -1,0 +1,43 @@
+name: Publish Spanish Windows preview
+on:
+  push:
+    branches: [ops/publish-es-beta1]
+    paths: [.github/workflows/publish-es-beta1.yml]
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-es-beta1
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Natsujmgl/natsudj
+      TAG: v0.2.0-beta.1
+      SOURCE_SHA: 3b6849064512ad9f0b4582de865b488c6421c920
+      ARTIFACT_ID: "17773460287"
+    steps:
+      - name: Verify the exact Windows build and publish a portable executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cd "$work"
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release already exists; no changes made."
+            exit 0
+          fi
+          meta="$(gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID")"
+          jq -e --arg sha "$SOURCE_SHA" '.workflow_run.head_sha == $sha and .workflow_run.id == 51596800221 and .expired == false and .name == "NatsuDJ-Windows-x64"' <<< "$meta" >/dev/null
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip" > artifact.zip
+          echo "02a0d7391115a28dc869c24d8e3c11f50db59c3ca02914038fa40f0cc52a627e  artifact.zip" | sha256sum --check
+          unzip -p artifact.zip rust-dj.exe > NatsuDJ-Windows-x64.exe
+          file NatsuDJ-Windows-x64.exe | grep -E 'PE32\+ executable.*x86-64'
+          sha256sum NatsuDJ-Windows-x64.exe
+          gh release create "$TAG" NatsuDJ-Windows-x64.exe --repo "$GH_REPO" --target "$SOURCE_SHA" --prerelease --latest=false --title 'NatsuDJ en español · Vista previa para Windows' --notes 'Ejecutable portable para Windows x64, sin instalador. Incluye interfaz y guía en español, biblioteca local, arrastrar y soltar y diseño adaptable. Compilación verificada en GitHub Actions; versión de prueba. El ejecutable no está firmado.'
