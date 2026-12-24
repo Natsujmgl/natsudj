@@ -12,6 +12,7 @@ pub const DEFAULT_EXTERNAL_PORT: u16 = 9000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppConfig {
     pub last_dir: Option<PathBuf>,
+    pub library_root: Option<PathBuf>,
     pub sampler_paths: [Option<PathBuf>; NUM_SAMPLER_PADS],
     pub external_port: u16,
     pub key_bindings: BTreeMap<String, String>,
@@ -21,6 +22,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             last_dir: None,
+            library_root: None,
             sampler_paths: std::array::from_fn(|_| None),
             external_port: DEFAULT_EXTERNAL_PORT,
             key_bindings: BTreeMap::new(),
@@ -59,6 +61,12 @@ impl AppConfig {
                 out.push('\n');
             }
         }
+        if let Some(dir) = &self.library_root {
+            let path = dir.to_string_lossy();
+            if !path.contains(['\n', '\r']) {
+                out.push_str(&format!("library_root={path}\n"));
+            }
+        }
         for (idx, pad) in self.sampler_paths.iter().enumerate() {
             if let Some(path) = pad {
                 let s = path.to_string_lossy();
@@ -83,7 +91,7 @@ impl AppConfig {
     pub fn parse_str(text: &str) -> Self {
         let mut cfg = Self::default();
         for raw_line in text.lines() {
-            let line = raw_line.trim();
+            let line = raw_line.trim_start();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -92,6 +100,8 @@ impl AppConfig {
             };
             if key == "last_dir" && !val.is_empty() {
                 cfg.last_dir = Some(PathBuf::from(val));
+            } else if key == "library_root" && !val.is_empty() {
+                cfg.library_root = Some(PathBuf::from(val));
             } else if let Some(idx_str) = key.strip_prefix("pad_") {
                 if let Ok(idx) = idx_str.parse::<usize>() {
                     if idx < NUM_SAMPLER_PADS && !val.is_empty() {
@@ -99,14 +109,15 @@ impl AppConfig {
                     }
                 }
             } else if key == "external_port" {
-                if let Ok(port) = val.parse::<u16>() {
+                if let Ok(port) = val.trim().parse::<u16>() {
                     if port > 0 {
                         cfg.external_port = port;
                     }
                 }
             } else if let Some(action) = key.strip_prefix("key_") {
                 if !action.is_empty() && !val.is_empty() {
-                    cfg.key_bindings.insert(action.to_string(), val.to_string());
+                    cfg.key_bindings
+                        .insert(action.to_string(), val.trim_end().to_string());
                 }
             }
         }
@@ -154,13 +165,16 @@ mod tests {
     fn test_config_roundtrip() {
         let mut cfg = AppConfig {
             last_dir: Some(PathBuf::from("/music/sets")),
+            library_root: Some(PathBuf::from("/music/Música = Sets ")),
             external_port: 9123,
             ..Default::default()
         };
         cfg.sampler_paths[0] = Some(PathBuf::from("/sfx/airhorn.wav"));
         cfg.sampler_paths[5] = Some(PathBuf::from("/sfx/jingle.mp3"));
-        cfg.key_bindings.insert("play_a".to_string(), "Space".to_string());
-        cfg.key_bindings.insert("pad_1".to_string(), "F9".to_string());
+        cfg.key_bindings
+            .insert("play_a".to_string(), "Space".to_string());
+        cfg.key_bindings
+            .insert("pad_1".to_string(), "F9".to_string());
 
         let text = cfg.serialize();
         let parsed = AppConfig::parse_str(&text);
