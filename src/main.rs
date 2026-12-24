@@ -14,7 +14,8 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([1024.0, 640.0])
+            .with_min_inner_size([540.0, 420.0])
+            .with_clamp_size_to_monitor_size(true)
             .with_title("RustDJ"),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
