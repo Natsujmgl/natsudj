@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,12 +17,31 @@ use crate::external::{ExternalCommand, ExternalControlServer};
 use crate::library::automix::{AutomixAction, AutomixEngine, DeckSnapshot};
 use crate::library::db::LibraryDb;
 use crate::library::vdj_import::{default_vdj_database_path, import_vdj_database_file};
-use crate::library::LibraryBrowser;
+use crate::library::{is_supported_audio_file, LibraryBrowser};
 use crate::midi::{MidiAction, MidiManager};
 use crate::ui::widgets::{
     eq_band_row, format_time, jog_wheel, overview_waveform, parallel_waveform, vu_meter, BG_DARK,
     CUE_COLOR, DECK_A_COLOR, DECK_B_COLOR, HOT_CUE_COLORS, PANEL_BG,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoothLayout {
+    Wide,
+    TwoDecks,
+    Stacked,
+}
+
+impl BoothLayout {
+    fn for_width(width: f32) -> Self {
+        if width >= 1080.0 {
+            Self::Wide
+        } else if width >= 760.0 {
+            Self::TwoDecks
+        } else {
+            Self::Stacked
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShortcutAction {
@@ -560,6 +579,8 @@ pub struct DjApp {
     show_midi_window: bool,
     show_automix_window: bool,
     vdj_import_status: Option<String>,
+    dropped_audio: VecDeque<PathBuf>,
+    rejected_drops: usize,
     last_frame_time: Instant,
     last_config_error: Option<String>,
 }
@@ -631,6 +652,8 @@ impl DjApp {
             show_midi_window: false,
             show_automix_window: false,
             vdj_import_status: None,
+            dropped_audio: VecDeque::new(),
+            rejected_drops: 0,
             last_frame_time: Instant::now(),
             last_config_error: None,
         }
@@ -677,6 +700,91 @@ impl DjApp {
                 state.loading = false;
                 state.error = Some(err);
             }
+        }
+    }
+
+    fn render_audio_drop(&mut self, ctx: &egui::Context) {
+        let (hovering, dropped) = ctx.input(|i| {
+            (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone())
+        });
+        if !dropped.is_empty() {
+            let (paths, rejected) = classify_dropped_audio(dropped);
+            self.rejected_drops += rejected;
+            for path in paths {
+                if !self.dropped_audio.contains(&path) {
+                    self.dropped_audio.push_back(path);
+                }
+            }
+        }
+
+        if hovering {
+            egui::Area::new(egui::Id::new("native_audio_drop_hint"))
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 12.0])
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label("Soltá los archivos de audio para elegir un deck");
+                    });
+                });
+        }
+
+        if self.dropped_audio.is_empty() && self.rejected_drops == 0 {
+            return;
+        }
+
+        // Native file-drop events do not consistently carry the pointer position.
+        // Choose a deck explicitly rather than guessing which track to replace.
+        let mut open = true;
+        let mut target = None;
+        let mut skip = false;
+        egui::Window::new("Cargar audio arrastrado")
+            .id(egui::Id::new("native_audio_drop"))
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if self.rejected_drops > 0 {
+                    ui.label(format!(
+                        "Archivos omitidos: {}. Formatos: MP3, WAV, FLAC, OGG, AAC y M4A.",
+                        self.rejected_drops
+                    ));
+                }
+                if let Some(path) = self.dropped_audio.front() {
+                    let name = path.file_name().unwrap_or_else(|| path.as_os_str());
+                    ui.add_sized(
+                        [260.0, 20.0],
+                        egui::Label::new(name.to_string_lossy()).truncate(),
+                    ).on_hover_text(name.to_string_lossy());
+                    if self.dropped_audio.len() > 1 {
+                        ui.label(format!("{} archivos pendientes", self.dropped_audio.len()));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(!self.deck_a.loading, egui::Button::new("Deck A")).clicked() {
+                            target = Some(DeckId::A);
+                        }
+                        if ui.add_enabled(!self.deck_b.loading, egui::Button::new("Deck B")).clicked() {
+                            target = Some(DeckId::B);
+                        }
+                        skip = ui.button("Omitir").clicked();
+                    });
+                } else if ui.button("Cerrar").clicked() {
+                    skip = true;
+                }
+            });
+
+        if !open {
+            self.dropped_audio.clear();
+            self.rejected_drops = 0;
+        } else if let Some(deck) = target {
+            if let Some(path) = self.dropped_audio.pop_front() {
+                self.request_load_target(LoadTarget::Deck(deck), path);
+            }
+            self.rejected_drops = 0;
+        } else if skip {
+            self.dropped_audio.pop_front();
+            self.rejected_drops = 0;
         }
     }
 
@@ -1209,10 +1317,9 @@ impl DjApp {
         let peak_master = self.engine.telemetry().peak_master();
 
         egui::TopBottomPanel::top("top_bar")
-            .exact_height(44.0)
             .frame(egui::Frame::none().fill(BG_DARK).inner_margin(egui::Margin::symmetric(10.0, 6.0)))
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new("RustDJ")
                             .size(18.0)
@@ -1221,26 +1328,24 @@ impl DjApp {
                     );
                     ui.separator();
 
-                    if info.active {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} | {} Hz | {} ch",
-                                info.name, info.sample_rate, info.channels
-                            ))
-                            .size(12.0)
-                            .color(Color32::from_rgb(160, 210, 165)),
-                        );
+                    let (audio_status, status_color) = if info.active {
+                        (
+                            format!("{} | {} Hz | {} ch", info.name, info.sample_rate, info.channels),
+                            Color32::from_rgb(160, 210, 165),
+                        )
                     } else {
-                        let msg = info
-                            .status_message
-                            .as_deref()
-                            .unwrap_or("Offline audio mode");
-                        ui.label(
-                            egui::RichText::new(format!("Audio offline: {msg}"))
-                                .size(12.0)
-                                .color(Color32::from_rgb(245, 185, 70)),
-                        );
-                    }
+                        let msg = info.status_message.as_deref().unwrap_or("Offline audio mode");
+                        (format!("Audio offline: {msg}"), Color32::from_rgb(245, 185, 70))
+                    };
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width().min(210.0).max(80.0), 20.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(&audio_status).size(12.0).color(status_color),
+                            ).truncate()).on_hover_text(&audio_status);
+                        },
+                    );
 
                     ui.separator();
                     let split_active = self.routing_mode == OutputRoutingMode::SplitMono;
@@ -1466,7 +1571,8 @@ impl DjApp {
                         );
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("MASTER").size(11.5).strong());
                         let peak_pct = (peak_master * 100.0).clamp(0.0, 100.0);
                         ui.label(
                             egui::RichText::new(format!("{peak_pct:3.0}%"))
@@ -1492,7 +1598,6 @@ impl DjApp {
                                 .send(AudioCommand::SetMasterGain(self.master_gain));
                         }
 
-                        ui.label(egui::RichText::new("MASTER").size(11.5).strong());
                     });
                 });
             });
@@ -1512,6 +1617,8 @@ impl DjApp {
         let lb = telemetry.loop_state(DeckId::B);
         let loop_b = lb.active.then_some((lb.start_frame, lb.end_frame));
 
+        let wave_height = (ctx.screen_rect().height() * 0.065).clamp(26.0, 48.0);
+
         egui::TopBottomPanel::top("parallel_waveforms")
             .frame(egui::Frame::none().fill(BG_DARK).inner_margin(egui::Margin::symmetric(8.0, 4.0)))
             .show(ctx, |ui| {
@@ -1523,7 +1630,7 @@ impl DjApp {
                     &hc_a,
                     loop_a,
                     DECK_A_COLOR,
-                    48.0,
+                    wave_height,
                 ) {
                     let _ = self.engine.send(AudioCommand::Seek {
                         deck: DeckId::A,
@@ -1539,7 +1646,7 @@ impl DjApp {
                     &hc_b,
                     loop_b,
                     DECK_B_COLOR,
-                    48.0,
+                    wave_height,
                 ) {
                     let _ = self.engine.send(AudioCommand::Seek {
                         deck: DeckId::B,
@@ -1554,13 +1661,14 @@ impl DjApp {
         let mut nav_dir: Option<PathBuf> = None;
         let mut load_req: Option<(LoadTarget, PathBuf)> = None;
 
+        let max_height = (ctx.screen_rect().height() * 0.34).max(132.0);
         egui::TopBottomPanel::bottom("library_panel")
             .resizable(true)
-            .default_height(170.0)
-            .min_height(100.0)
+            .default_height(170.0_f32.min(max_height))
+            .height_range(100.0..=max_height)
             .frame(egui::Frame::none().fill(PANEL_BG).inner_margin(egui::Margin::same(8.0)))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Up").clicked() {
                         self.library.go_up();
                         dir_changed = true;
@@ -1627,21 +1735,21 @@ impl DjApp {
                         );
                     }
 
-                    ui.label(
-                        egui::RichText::new(self.library.current_dir.to_string_lossy().as_ref())
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.library.search_query)
+                            .hint_text("Filter tracks...")
+                            .desired_width(150.0),
+                    );
+                });
+
+                let path = self.library.current_dir.to_string_lossy();
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(path.as_ref())
                             .size(11.5)
                             .color(Color32::from_rgb(160, 168, 184)),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.library.search_query)
-                                .hint_text("Search tracks...")
-                                .desired_width(210.0),
-                        );
-                        ui.label("Filter:");
-                    });
-                });
+                    ).truncate(),
+                ).on_hover_text(path.as_ref());
 
                 if let Some(err) = &self.library.last_error {
                     ui.label(egui::RichText::new(err).color(DECK_B_COLOR).size(11.5));
@@ -1660,7 +1768,8 @@ impl DjApp {
                             ui.horizontal(|ui| {
                                 if entry.is_dir {
                                     if ui
-                                        .button(format!("[DIR] {}", entry.name))
+                                        .add(egui::Button::new(format!("[DIR] {}", entry.name)).truncate())
+                                        .on_hover_text(&entry.name)
                                         .clicked()
                                     {
                                         nav_dir = Some(entry.path.clone());
@@ -1748,7 +1857,8 @@ impl DjApp {
                                         ui.add_space(16.0);
                                     }
 
-                                    ui.label(egui::RichText::new(&entry.name).size(13.0));
+                                    ui.add(egui::Label::new(egui::RichText::new(&entry.name).size(13.0)).truncate())
+                                        .on_hover_text(&entry.name);
                                 }
                             });
                         }
@@ -1771,10 +1881,10 @@ impl DjApp {
         let mut load_pad_req: Option<(usize, PathBuf)> = None;
 
         egui::TopBottomPanel::bottom("sampler_strip")
-            .exact_height(48.0)
             .frame(egui::Frame::none().fill(Color32::from_rgb(22, 25, 33)).inner_margin(egui::Margin::symmetric(8.0, 6.0)))
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
+                egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
+                ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("JINGLES")
                             .strong()
@@ -1840,7 +1950,8 @@ impl DjApp {
                         let _ = self.engine.send(AudioCommand::SamplerStopAll);
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("VOL").size(10.0));
                         let vol_resp = ui.add(
                             egui::Slider::new(&mut self.sampler_volume, 0.0..=1.5)
                                 .show_value(false),
@@ -1853,8 +1964,8 @@ impl DjApp {
                                 .engine
                                 .send(AudioCommand::SamplerSetVolume(self.sampler_volume));
                         }
-                        ui.label(egui::RichText::new("VOL").size(10.0));
                     });
+                });
                 });
             });
 
@@ -1867,30 +1978,49 @@ impl DjApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG_DARK).inner_margin(egui::Margin::same(8.0)))
             .show(ctx, |ui| {
-                let total_w = ui.available_width();
-                let total_h = ui.available_height();
-                let mixer_w = (total_w * 0.31).clamp(275.0, 380.0);
-                let deck_w = ((total_w - mixer_w - 16.0) * 0.5).max(230.0);
+                let layout = BoothLayout::for_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("booth_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let width = ui.available_width();
+                        let gap = ui.spacing().item_spacing.x;
+                        let panel = |ui: &mut egui::Ui, width: f32, content: &mut dyn FnMut(&mut egui::Ui)| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(width.max(0.0), 0.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(width.max(0.0));
+                                    content(ui);
+                                },
+                            );
+                        };
 
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(deck_w, total_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| self.render_deck_panel(ui, DeckId::A),
-                    );
-                    ui.add_space(4.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(mixer_w, total_h),
-                        egui::Layout::top_down(egui::Align::Center),
-                        |ui| self.render_mixer_panel(ui),
-                    );
-                    ui.add_space(4.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(deck_w, total_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| self.render_deck_panel(ui, DeckId::B),
-                    );
-                });
+                        match layout {
+                            BoothLayout::Wide => {
+                                let mixer_width = (width * 0.30).clamp(290.0, 380.0);
+                                let deck_width = (width - mixer_width - 2.0 * gap) / 2.0;
+                                ui.horizontal_top(|ui| {
+                                    panel(ui, deck_width, &mut |ui| self.render_deck_panel(ui, DeckId::A));
+                                    panel(ui, mixer_width, &mut |ui| self.render_mixer_panel(ui));
+                                    panel(ui, deck_width, &mut |ui| self.render_deck_panel(ui, DeckId::B));
+                                });
+                            }
+                            BoothLayout::TwoDecks => {
+                                let deck_width = (width - gap) / 2.0;
+                                ui.horizontal_top(|ui| {
+                                    panel(ui, deck_width, &mut |ui| self.render_deck_panel(ui, DeckId::A));
+                                    panel(ui, deck_width, &mut |ui| self.render_deck_panel(ui, DeckId::B));
+                                });
+                                self.render_mixer_panel(ui);
+                            }
+                            BoothLayout::Stacked => {
+                                self.render_deck_panel(ui, DeckId::A);
+                                self.render_deck_panel(ui, DeckId::B);
+                                self.render_mixer_panel(ui);
+                            }
+                        }
+                    });
             });
     }
 
@@ -2046,7 +2176,7 @@ impl DjApp {
                     .and_then(|t| t.bpm)
                     .map(|b| b * (1.0 + state.pitch_pct / 100.0));
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(format_time(elapsed))
                             .monospace()
@@ -2073,7 +2203,7 @@ impl DjApp {
                         );
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!("{:+.1}%", state.pitch_pct))
                                 .monospace()
@@ -2114,7 +2244,7 @@ impl DjApp {
                 ui.add_space(6.0);
 
                 // Jog wheel + Transport controls + Vertical Pitch fader
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if let Some(delta_secs) = jog_wheel(ui, elapsed, is_active, color, 68.0) {
                         if let Some(sr) = active_sr {
                             let max_frame = active_total_frames.saturating_sub(1) as f64;
@@ -2127,7 +2257,8 @@ impl DjApp {
                     }
 
                     ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
+                        ui.set_max_width((ui.available_width() - 52.0).max(180.0));
+                        ui.horizontal_wrapped(|ui| {
                             let play_text = if is_active { "PAUSE" } else { "PLAY" };
                             let play_fill = if is_active {
                                 Color32::from_rgb(45, 165, 85)
@@ -2190,7 +2321,7 @@ impl DjApp {
 
                         ui.add_space(5.0);
 
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let neg_resp = ui.add(
                                 egui::Button::new(egui::RichText::new("BEND -").size(12.0))
                                     .min_size(Vec2::new(60.0, 30.0))
@@ -2312,7 +2443,7 @@ impl DjApp {
                         });
                     });
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.label(egui::RichText::new("PITCH").size(10.0));
                             let max_p = state.pitch_range.max_pct();
@@ -2340,7 +2471,7 @@ impl DjApp {
                 ui.add_space(6.0);
 
                 // 8 Hot Cue pads (left-click: set/jump, right-click: clear)
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("HOT CUES").size(10.0).color(Color32::GRAY));
                     for slot in 0..NUM_HOT_CUES {
                         let is_set = hot_cues[slot].is_some();
@@ -2377,7 +2508,7 @@ impl DjApp {
                 ui.add_space(4.0);
 
                 // BPM-quantized Auto-Loops
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("LOOP").size(11.0).color(Color32::GRAY));
                     for (lbl, beats) in [("1", 1.0f32), ("2", 2.0), ("4", 4.0), ("8", 8.0)] {
                         if ui
@@ -2427,7 +2558,7 @@ impl DjApp {
                 ui.add_space(4.0);
 
                 // BPM-synced Deck FX + momentary Vinyl Brake
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("FX").size(11.0).color(Color32::GRAY));
                     let mut fx_changed = false;
                     for (lbl, kind) in [
@@ -2722,6 +2853,7 @@ impl DjApp {
             .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(52, 56, 70)))
             .inner_margin(egui::Margin::same(8.0))
             .show(ui, |ui| {
+                ui.spacing_mut().slider_width = ((ui.available_width() - 16.0) * 0.5 - 70.0).clamp(48.0, 100.0);
                 ui.label(egui::RichText::new("MIXER").strong().size(12.5));
                 ui.add_space(2.0);
 
@@ -3650,6 +3782,17 @@ impl DjApp {
     }
 }
 
+fn classify_dropped_audio(files: Vec<egui::DroppedFile>) -> (Vec<PathBuf>, usize) {
+    let count = files.len();
+    let paths: Vec<_> = files
+        .into_iter()
+        .filter_map(|file| file.path)
+        .filter(|path| is_supported_audio_file(path) && path.is_file())
+        .collect();
+    let rejected = count - paths.len();
+    (paths, rejected)
+}
+
 impl Default for DjApp {
     fn default() -> Self {
         Self::new()
@@ -3700,6 +3843,7 @@ impl eframe::App for DjApp {
         self.render_sampler_strip(ctx);
         self.render_booth(ctx);
 
+        self.render_audio_drop(ctx);
         self.render_floating_shortcuts(ctx);
         self.render_guide_window(ctx);
         self.render_external_window(ctx);
@@ -3718,6 +3862,46 @@ impl eframe::App for DjApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn booth_reflows_at_width_breakpoints() {
+        for (width, expected) in [
+            (523.0, BoothLayout::Stacked),
+            (759.0, BoothLayout::Stacked),
+            (760.0, BoothLayout::TwoDecks),
+            (1079.0, BoothLayout::TwoDecks),
+            (1080.0, BoothLayout::Wide),
+            (1904.0, BoothLayout::Wide),
+        ] {
+            assert_eq!(BoothLayout::for_width(width), expected, "width {width}");
+        }
+    }
+
+    #[test]
+    fn filters_native_drops_without_losing_valid_paths() {
+        let dir = std::env::temp_dir().join(format!("natsudj-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("grabación 1.WAV");
+        let second = dir.join("grabación 2.flac");
+        let other = dir.join("notes.txt");
+        let folder = dir.join("folder.mp3");
+        std::fs::create_dir_all(&folder).unwrap();
+        for path in [&first, &second, &other] {
+            std::fs::write(path, []).unwrap();
+        }
+        let file = |path| egui::DroppedFile { path: Some(path), ..Default::default() };
+        let drops = vec![
+            file(first.clone()),
+            file(other),
+            egui::DroppedFile::default(),
+            file(folder),
+            file(dir.join("missing.wav")),
+            file(second.clone()),
+        ];
+        let result = classify_dropped_audio(drops);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result, (vec![first, second], 4));
+    }
 
     #[test]
     fn test_shortcut_map_remap_and_config_roundtrip() {
