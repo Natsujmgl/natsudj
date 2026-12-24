@@ -15,9 +15,9 @@ Mezclador DJ liviano, multiplataforma y de un solo ejecutable portable escrito e
 
 ## Biblioteca local
 
-1. En el panel inferior, usá **Choose Music Folder** para elegir tu carpeta de música. NatsuDJ la recuerda al volver a abrir el mismo ejecutable.
-2. En **Music Library**, buscá por título, artista o nombre de archivo, incluyendo los temas en subcarpetas. Si el archivo no trae etiquetas, se muestra su nombre. El escaneo no copia ni modifica los archivos.
-3. Pulsá **A** o **B** junto a un tema para cargarlo sin iniciar la reproducción. Usá **Refresh** después de agregar o quitar archivos, o **Browse** para navegar una carpeta a la vez.
+1. En el panel inferior, usá **Elegir carpeta** para elegir tu carpeta de música. NatsuDJ la recuerda al volver a abrir el mismo ejecutable.
+2. En **Biblioteca**, buscá por título, artista o nombre de archivo, incluyendo los temas en subcarpetas. Si el archivo no trae etiquetas, se muestra su nombre. El escaneo no copia ni modifica los archivos.
+3. Pulsá **Cargar A** o **Cargar B** junto a un tema para cargarlo sin iniciar la reproducción. Usá **Actualizar** después de agregar o quitar archivos, o **Explorar** para navegar una carpeta a la vez.
 
 ## Inicio rápido
 

@@ -95,7 +95,7 @@ impl Catalog {
                 }
             }) {
             Ok(_) => self.job = Some(ScanJob { cancel, results }),
-            Err(err) => self.error = Some(format!("Could not start library scan: {err}")),
+            Err(err) => self.error = Some(format!("No se pudo empezar a buscar canciones: {err}")),
         }
     }
 
@@ -114,7 +114,7 @@ impl Catalog {
             Ok(Err(err)) => self.error = Some(err),
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.error = Some("Library scan stopped unexpectedly".into())
+                self.error = Some("Se interrumpió la búsqueda de canciones".into())
             }
         }
         self.job = None;
@@ -152,7 +152,7 @@ fn scan(root: &Path, cancel: &AtomicBool) -> Result<ScanResult, String> {
         }
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(err) if dir == root => return Err(format!("Cannot open music folder: {err}")),
+            Err(err) if dir == root => return Err(format!("No se pudo abrir la carpeta de música: {err}")),
             Err(_) => {
                 result.unreadable += 1;
                 continue;
@@ -360,7 +360,7 @@ mod tests {
             .error
             .as_deref()
             .unwrap()
-            .contains("Cannot open music folder"));
+            .contains("No se pudo abrir la carpeta de música"));
     }
 
     fn finish_scan(catalog: &mut Catalog) {
