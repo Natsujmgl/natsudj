@@ -261,7 +261,7 @@ pub fn decode_track(path: &Path) -> Result<TrackData, String> {
         let sbuf = sample_buf.get_or_insert_with(|| {
             SampleBuffer::<i16>::new(decoded.capacity() as u64, spec)
         });
-        if sbuf.capacity() < decoded.capacity() {
+        if sbuf.capacity() < decoded.capacity().saturating_mul(channels) {
             *sbuf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
         }
         sbuf.copy_interleaved_ref(decoded);

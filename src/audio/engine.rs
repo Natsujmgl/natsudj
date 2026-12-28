@@ -826,7 +826,14 @@ impl AudioEngine {
     }
 
     pub fn start_recording(&mut self, path: PathBuf) -> Result<(), String> {
+        if !self.device_info.active {
+            return Err("No hay salida de audio disponible".into());
+        }
         self.recorder.start(path)
+    }
+
+    pub fn recording_finished(&self) -> bool {
+        self.recorder.finished()
     }
 
     pub fn stop_recording(&mut self) -> Result<RecordingSummary, String> {

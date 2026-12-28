@@ -46,6 +46,7 @@ pub struct StreamingTrack {
     seek_tx: Producer<(u64, usize)>,
     generation: u64,
     pending_seek: Option<usize>,
+    last_position: usize,
     stop_flag: Arc<AtomicBool>,
     current: Option<StreamChunk>,
     next: Option<StreamChunk>,
@@ -160,7 +161,7 @@ fn decode_next_packet_to_pcm(
 
         let sbuf = sample_buf
             .get_or_insert_with(|| SampleBuffer::<i16>::new(decoded.capacity() as u64, spec));
-        if sbuf.capacity() < decoded.capacity() {
+        if sbuf.capacity() < decoded.capacity().saturating_mul(channels) {
             *sbuf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
         }
         sbuf.copy_interleaved_ref(decoded);
@@ -334,6 +335,7 @@ impl StreamingTrack {
             seek_tx,
             generation: 0,
             pending_seek: None,
+            last_position: 0,
             stop_flag,
             current: None,
             next: None,
@@ -358,6 +360,14 @@ impl StreamingTrack {
             self.request_seek(target, drop_chunk);
             return;
         }
+        let pos = pos_frame.max(0.0) as usize;
+        // Loop wraps and play-after-EOF can rewind without an explicit seek.
+        // Reuse the current PCM block whenever it still contains the target.
+        if pos < self.last_position && !self.contains_frame(pos) {
+            self.request_seek(pos, drop_chunk);
+            return;
+        }
+        self.last_position = pos;
         // A decoder can publish an old chunk between flushing and seeking.
         let id = self.generation;
         let mut take_chunk = || {
@@ -369,12 +379,10 @@ impl StreamingTrack {
                 None
             }
         };
-        let pos = pos_frame.max(0.0) as usize;
-
         if self.current.is_none() {
             self.current = take_chunk();
         }
-        if self.next.is_none() {
+        if self.current.is_some() && self.next.is_none() {
             self.next = take_chunk();
         }
 
@@ -388,6 +396,13 @@ impl StreamingTrack {
                 // Refill lookahead on the next frame, keeping this pass bounded.
             }
         }
+    }
+
+    #[inline]
+    fn contains_frame(&self, pos: usize) -> bool {
+        [&self.current, &self.next].into_iter().flatten().any(|chunk| {
+            pos >= chunk.start_frame && pos - chunk.start_frame < chunk.frames
+        })
     }
 
     /// RT-safe read across `current` and `next` chunks without blocking or dropping.
@@ -410,6 +425,7 @@ impl StreamingTrack {
 
     /// RT-safe non-blocking seek: flushes buffered chunks to `drop_chunk` and signals decoder.
     pub fn request_seek(&mut self, frame: usize, drop_chunk: &mut impl FnMut(Arc<[i16]>)) {
+        self.last_position = frame;
         if let Some(old) = self.current.take() {
             drop_chunk(old.samples);
         }
@@ -500,6 +516,17 @@ mod tests {
         }
         assert!(seek_ready, "stream should deliver audio after seek");
 
+        let before = stream.generation;
+        stream.prepare_buffers(0.0, &mut |b| discarded.push(b));
+        assert_ne!(stream.generation, before, "rewinding beyond the cached block requests fresh PCM");
+        for _ in 0..100 {
+            stream.prepare_buffers(0.0, &mut |b| discarded.push(b));
+            if stream.contains_frame(125) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(stream.contains_frame(125));
         drop(stream);
         let _ = std::fs::remove_file(&path);
     }

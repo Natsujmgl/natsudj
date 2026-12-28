@@ -76,10 +76,26 @@ fn find_pair_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-/// Searches standard cache and sibling locations for pre-separated `(vocals, instrumental)` stems.
+/// Keep different recordings with the same filename in separate cache directories.
+fn cache_key(path: &Path, len: u64, modified: std::time::SystemTime) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut key);
+    len.hash(&mut key);
+    modified.hash(&mut key);
+    format!("v2-{:016x}", key.finish())
+}
+
+fn track_cache_dir(path: &Path) -> Option<PathBuf> {
+    let canonical = path.canonicalize().ok()?;
+    let meta = canonical.metadata().ok()?;
+    let key = cache_key(&canonical, meta.len(), meta.modified().ok()?);
+    Some(stems_cache_dir().join(key))
+}
+
 pub fn find_cached_stems(track_path: &Path) -> Option<(PathBuf, PathBuf)> {
     let stem = track_path.file_stem()?.to_str()?;
-    let cache = stems_cache_dir();
+    let cache = track_cache_dir(track_path)?;
 
     if let Some(pair) = find_pair_in_dir(&cache.join(stem)) {
         return Some(pair);
@@ -271,8 +287,10 @@ impl StemSeparatorWorker {
                                     Err(message) => StemJobStatus::Error { deck, message },
                                 }
                             } else {
-                                let cache_dir = stems_cache_dir();
-                                match run_demucs(&track_path, &cache_dir) {
+                                let result = track_cache_dir(&track_path)
+                                    .ok_or_else(|| "No se pudo identificar el archivo original".to_string())
+                                    .and_then(|dir| run_demucs(&track_path, &dir));
+                                match result {
                                     Ok(()) => match find_cached_stems(&track_path) {
                                         Some((v, i)) => {
                                             match load_stem_pair(&v, &i, &track_path, bpm) {
@@ -334,5 +352,21 @@ impl StemSeparatorWorker {
 
     pub fn try_recv(&self) -> Option<(u64, StemJobStatus)> {
         self.res_rx.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_distinguishes_same_name_and_replaced_tracks() {
+        let a = Path::new("set-a/intro.wav");
+        let b = Path::new("set-b/intro.wav");
+        let time = std::time::UNIX_EPOCH;
+        let key = cache_key(a, 100, time);
+        assert_ne!(key, cache_key(b, 100, time));
+        assert_ne!(key, cache_key(a, 101, time));
+        assert_ne!(key, cache_key(a, 100, time + std::time::Duration::from_secs(1)));
     }
 }

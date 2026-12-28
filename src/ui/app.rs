@@ -912,7 +912,18 @@ impl DjApp {
                 StemJobStatus::Ready { deck, stems } => {
                     let state = self.deck_state_mut(deck);
                     state.stems_loading = false;
-                    if state.track.as_ref().map(|t| &t.path) != Some(&stems.path) {
+                    let Some(track) = &state.track else { continue };
+                    if track.path != stems.path {
+                        continue;
+                    }
+                    // The UI, stored cues and deck all share the original frame clock.
+                    if track.sample_rate != stems.sample_rate
+                        || track.total_frames.abs_diff(stems.total_frames) > track.sample_rate as usize / 4
+                    {
+                        state.stems_error = Some(format!(
+                            "La separación debe coincidir con la duración y frecuencia original ({} Hz)",
+                            track.sample_rate
+                        ));
                         continue;
                     }
                     if !self.engine.send(AudioCommand::LoadStems { deck, stems }) {
@@ -1573,6 +1584,11 @@ impl DjApp {
                             .send(AudioCommand::SetAutoGain(self.auto_gain_enabled));
                     }
 
+                    if self.engine.recording_finished() {
+                        if let Err(err) = self.engine.stop_recording() {
+                            self.rec_status_msg = Some(format!("Grabación interrumpida: {err}"));
+                        }
+                    }
                     let is_rec = self.engine.is_recording();
                     let rec_label = if is_rec {
                         icon_label(ui, '⏹', &format!("Detener {}", format_time(self.engine.recording_elapsed_secs())))
@@ -1627,7 +1643,8 @@ impl DjApp {
                         } else if let Some(path) = rfd::FileDialog::new()
                             .set_title("Guardar la grabación")
                             .add_filter("Audio WAV", &["wav"])
-                            .set_file_name("RustDJ_Set.wav")
+                            .set_file_name(format!("NatsuDJ_{}.wav", std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()))
                             .save_file()
                         {
                             if let Err(err) = self.engine.start_recording(path) {
@@ -1642,7 +1659,11 @@ impl DjApp {
                         ui.label(
                             egui::RichText::new(msg)
                                 .size(10.5)
-                                .color(Color32::from_rgb(160, 220, 175)),
+                                .color(if msg.starts_with("Grabado:") {
+                                    Color32::from_rgb(160, 220, 175)
+                                } else {
+                                    Color32::LIGHT_RED
+                                }),
                         );
                     }
 
