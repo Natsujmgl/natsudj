@@ -371,7 +371,7 @@ pub fn eq_band_row(
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
-            Vec2::new(34.0, 18.0),
+            Vec2::new(44.0, 18.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.label(egui::RichText::new(label).size(11.0).strong());
@@ -390,7 +390,7 @@ pub fn eq_band_row(
             changed = true;
         }
 
-        let kill_btn = egui::Button::new(egui::RichText::new("K").size(11.5).strong())
+        let kill_btn = egui::Button::new(egui::RichText::new("Cortar").size(11.5).strong())
             .min_size(Vec2::new(28.0, 24.0))
             .fill(if *killed {
                 Color32::from_rgb(200, 50, 50)
@@ -398,7 +398,7 @@ pub fn eq_band_row(
                 Color32::from_rgb(44, 48, 58)
             });
 
-        if ui.add(kill_btn).clicked() {
+        if ui.add(kill_btn).on_hover_text("Silenciar o recuperar esta banda").clicked() {
             *killed = !*killed;
             changed = true;
         }

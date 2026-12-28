@@ -69,7 +69,7 @@ impl LibraryBrowser {
         let read_dir = match fs::read_dir(&self.current_dir) {
             Ok(rd) => rd,
             Err(err) => {
-                self.last_error = Some(format!("Cannot read folder: {err}"));
+                self.last_error = Some(format!("No se pudo leer la carpeta: {err}"));
                 return;
             }
         };
