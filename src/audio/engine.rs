@@ -9,7 +9,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::path::PathBuf;
 use crate::analysis::loader::TrackData;
 use crate::analysis::stems::StemTrackData;
-use crate::analysis::stream::StreamingTrack;
+use crate::analysis::stream::{StreamingTrack, MAX_RETIRED_CHUNKS};
 use crate::audio::deck::{AudioSource, Deck, DeckId, LoopState, NUM_HOT_CUES};
 use crate::audio::dsp::OnePoleSmoother;
 use crate::audio::fx::FxKind;
@@ -55,6 +55,7 @@ pub enum AudioCommand {
         hot_cues_secs: [Option<f64>; NUM_HOT_CUES],
     },
     TogglePlay(DeckId),
+    StartPlay(DeckId),
     Seek {
         deck: DeckId,
         frame: f64,
@@ -145,6 +146,9 @@ pub enum AudioCommand {
 /// Wait-free atomic telemetry published by the audio thread for the UI thread.
 #[derive(Debug)]
 pub struct SharedTelemetry {
+    stream_error: AtomicBool,
+    disconnected: AtomicBool,
+    transport: [AtomicBool; 2],
     pos_a: AtomicU64,
     pos_b: AtomicU64,
     cue_a: AtomicU64,
@@ -168,6 +172,9 @@ impl Default for SharedTelemetry {
     fn default() -> Self {
         let nan_bits = f64::NAN.to_bits();
         Self {
+            stream_error: AtomicBool::new(false),
+            disconnected: AtomicBool::new(false),
+            transport: std::array::from_fn(|_| AtomicBool::new(false)),
             pos_a: AtomicU64::new(0),
             pos_b: AtomicU64::new(0),
             cue_a: AtomicU64::new(0),
@@ -204,6 +211,11 @@ impl SharedTelemetry {
             DeckId::B => self.cue_b.load(Ordering::Relaxed),
         };
         f64::from_bits(bits)
+    }
+
+    /// Playing excludes momentary CUE preview.
+    pub fn is_playing(&self, deck: DeckId) -> bool {
+        self.transport[deck as usize].load(Ordering::Relaxed)
     }
 
     pub fn is_active(&self, deck: DeckId) -> bool {
@@ -267,6 +279,8 @@ impl SharedTelemetry {
             .store(deck_a.cue_point().to_bits(), Ordering::Relaxed);
         self.cue_b
             .store(deck_b.cue_point().to_bits(), Ordering::Relaxed);
+        self.transport[DeckId::A as usize].store(deck_a.is_playing(), Ordering::Relaxed);
+        self.transport[DeckId::B as usize].store(deck_b.is_playing(), Ordering::Relaxed);
         self.playing_a
             .store(deck_a.is_active(), Ordering::Relaxed);
         self.playing_b
@@ -404,7 +418,14 @@ impl RtMixerState {
 
     #[inline]
     fn drain_commands(&mut self) {
-        while let Ok(cmd) = self.cmd_rx.pop() {
+        // Only this producer can consume free slots. Reserve enough for a
+        // whole seek before taking ownership of a command. Dropping a full
+        // queue error here could otherwise join a decoder on the audio thread.
+        for _ in 0..self.cmd_rx.slots().min(64) {
+            if self.trash_tx.slots() < MAX_RETIRED_CHUNKS {
+                break;
+            }
+            let Ok(cmd) = self.cmd_rx.pop() else { break };
             match cmd {
                 AudioCommand::LoadTrack { deck, track } => {
                     let old = match deck {
@@ -439,6 +460,12 @@ impl RtMixerState {
                     hot_cues_secs,
                 } => self.deck_mut(deck).restore_cues_secs(cue_secs, hot_cues_secs),
                 AudioCommand::TogglePlay(deck) => self.deck_mut(deck).toggle_play(),
+                AudioCommand::StartPlay(deck) => {
+                    let target = self.deck_mut(deck);
+                    if !target.is_playing() {
+                        target.toggle_play();
+                    }
+                }
                 AudioCommand::Seek { deck, frame } => {
                     let trash = &mut self.trash_tx;
                     let target_deck = match deck {
@@ -554,10 +581,10 @@ impl RtMixerState {
     #[inline]
     fn next_output_frame(&mut self) -> (f32, f32) {
         let trash = &mut self.trash_tx;
-        let (la, ra) = self.deck_a.next_frame_rt(&mut |b| {
+        let (la, ra) = self.deck_a.next_frame_rt(trash.slots() >= MAX_RETIRED_CHUNKS, &mut |b| {
             let _ = trash.push(TrashItem::Buffer(b));
         });
-        let (lb, rb) = self.deck_b.next_frame_rt(&mut |b| {
+        let (lb, rb) = self.deck_b.next_frame_rt(trash.slots() >= MAX_RETIRED_CHUNKS, &mut |b| {
             let _ = trash.push(TrashItem::Buffer(b));
         });
         let (sl, sr) = self.sampler.next_frame();
@@ -647,6 +674,8 @@ impl OutputSample for u16 {
 /// UI-facing handle to the lock-free real-time audio engine.
 pub struct AudioEngine {
     cmd_tx: Producer<AudioCommand>,
+    pending: std::collections::VecDeque<AudioCommand>,
+    pub overloaded: bool,
     trash_rx: Consumer<TrashItem>,
     recorder: MasterRecorder,
     telemetry: Arc<SharedTelemetry>,
@@ -667,6 +696,8 @@ impl AudioEngine {
                 recorder.set_sample_rate(device_info.sample_rate);
                 Self {
                     cmd_tx,
+                    pending: Default::default(),
+                    overloaded: false,
                     trash_rx,
                     recorder,
                     telemetry,
@@ -676,6 +707,8 @@ impl AudioEngine {
             }
             Err(reason) => Self {
                 cmd_tx,
+                pending: Default::default(),
+                overloaded: false,
                 trash_rx,
                 recorder,
                 telemetry,
@@ -719,8 +752,12 @@ impl AudioEngine {
         rt_state.deck_b.set_output_sample_rate(sample_rate as f64);
         rt_state.sampler.set_output_sample_rate(sample_rate as f64);
 
-        let err_fn = |_err: cpal::StreamError| {
-            // Avoid stderr locking or allocations from audio error callbacks.
+        let errors = Arc::clone(&rt_state.telemetry);
+        let err_fn = move |err: cpal::StreamError| {
+            if matches!(err, cpal::StreamError::DeviceNotAvailable) {
+                errors.disconnected.store(true, Ordering::Release);
+            }
+            errors.stream_error.store(true, Ordering::Relaxed);
         };
 
         let stream = match sample_format {
@@ -761,11 +798,34 @@ impl AudioEngine {
     }
 
     pub fn send(&mut self, cmd: AudioCommand) -> bool {
-        self.cmd_tx.push(cmd).is_ok()
+        if !self.device_info.active {
+            return false;
+        }
+        if self.pending.is_empty() && self.cmd_tx.slots() > 0 {
+            return self.cmd_tx.push(cmd).is_ok();
+        }
+        // Keep the FIFO on the UI thread. Never spin waiting for a callback.
+        if self.pending.len() >= CMD_QUEUE_CAPACITY {
+            self.overloaded = true;
+            return false;
+        }
+        self.pending.push_back(cmd);
+        true
     }
 
     /// Drops any replaced audio sources or streaming chunk buffers on the UI thread.
     pub fn collect_garbage(&mut self) {
+        if self.telemetry.disconnected.swap(false, Ordering::Acquire) {
+            self.device_info.active = false;
+        }
+        if self.telemetry.stream_error.swap(false, Ordering::Relaxed) {
+            self.device_info.status_message = Some("Error de salida. Revisá el dispositivo de audio.".into());
+        }
+        while self.cmd_tx.slots() > 0 {
+            let Some(cmd) = self.pending.pop_front() else { break };
+            // Single producer, so the free slot cannot disappear.
+            let _ = self.cmd_tx.push(cmd);
+        }
         while let Ok(item) = self.trash_rx.pop() {
             match item {
                 TrashItem::Source(src) => drop(src),
@@ -783,7 +843,14 @@ impl AudioEngine {
     }
 
     pub fn start_recording(&mut self, path: PathBuf) -> Result<(), String> {
+        if !self.device_info.active {
+            return Err("No hay salida de audio disponible".into());
+        }
         self.recorder.start(path)
+    }
+
+    pub fn recording_finished(&self) -> bool {
+        self.recorder.finished()
     }
 
     pub fn stop_recording(&mut self) -> Result<RecordingSummary, String> {
@@ -808,6 +875,21 @@ impl Default for AudioEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_pressure_defers_commands_without_losing_them() {
+        let (mut tx, rx) = RingBuffer::new(8);
+        let (mut trash, mut retired) = RingBuffer::new(MAX_RETIRED_CHUNKS);
+        assert!(trash.push(TrashItem::Buffer(Arc::from(vec![0i16; 2]))).is_ok());
+        let (tap, _recorder) = MasterRecorder::new_pair(48_000);
+        let mut rt = RtMixerState::new(48_000.0, rx, trash, tap, Arc::default());
+        assert!(tx.push(AudioCommand::SetDeckPfl { deck: DeckId::A, enabled: true }).is_ok());
+        rt.drain_commands();
+        assert!(!rt.deck_a.is_pfl());
+        assert!(retired.pop().is_ok());
+        rt.drain_commands();
+        assert!(rt.deck_a.is_pfl());
+    }
 
     #[test]
     fn test_crossfader_constant_power() {

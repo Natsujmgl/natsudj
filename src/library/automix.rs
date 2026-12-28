@@ -24,6 +24,7 @@ pub struct DeckSnapshot {
 enum AutomixPhase {
     Idle,
     WaitingInitialLoad(DeckId),
+    Starting { from: Option<DeckId>, to: DeckId, elapsed: f32 },
     Preloading { active: DeckId, next: DeckId },
     ReadyToMix { active: DeckId, next: DeckId },
     Crossfading { from: DeckId, to: DeckId, elapsed: f32 },
@@ -62,8 +63,28 @@ impl AutomixEngine {
         }
     }
 
+    /// A failed replacement may leave the previous track loaded on this deck.
+    /// Never use that stale track to satisfy a pending Automix request.
+    pub fn load_failed(&mut self, deck: DeckId) {
+        match self.phase {
+            AutomixPhase::WaitingInitialLoad(target)
+            | AutomixPhase::Preloading { next: target, .. }
+            | AutomixPhase::ReadyToMix { next: target, .. } if target == deck => {
+                self.phase = AutomixPhase::Idle;
+            }
+            _ => {}
+        }
+    }
+
     pub fn enqueue(&mut self, path: PathBuf) {
         self.queue.push(path);
+    }
+
+    pub fn move_song(&mut self, from: usize, to: usize) {
+        if from < self.queue.len() && to < self.queue.len() && from != to {
+            let song = self.queue.remove(from);
+            self.queue.insert(to, song);
+        }
     }
 
     pub fn remove(&mut self, idx: usize) {
@@ -78,27 +99,17 @@ impl AutomixEngine {
     }
 
     fn pop_next_track(&mut self, played: &HashSet<PathBuf>) -> Option<PathBuf> {
-        while !self.queue.is_empty() {
-            let candidate = self.queue.remove(0);
-            if self.skip_played && played.contains(&candidate) {
-                continue;
-            }
-            return Some(candidate);
-        }
-        None
+        let skip = self.skip_played;
+        let count = self.queue.iter().take_while(|p| skip && played.contains(*p)).count();
+        let end = (count + 1).min(self.queue.len());
+        let mut candidates = self.queue.drain(..end);
+        candidates.nth(count)
     }
 
     fn snap(deck: DeckId, a: DeckSnapshot, b: DeckSnapshot) -> DeckSnapshot {
         match deck {
             DeckId::A => a,
             DeckId::B => b,
-        }
-    }
-
-    fn other(deck: DeckId) -> DeckId {
-        match deck {
-            DeckId::A => DeckId::B,
-            DeckId::B => DeckId::A,
         }
     }
 
@@ -134,7 +145,7 @@ impl AutomixEngine {
                         });
                         self.phase = AutomixPhase::WaitingInitialLoad(DeckId::A);
                     }
-                } else if a.playing && !b.playing && a.remaining_secs <= (trans as f64 + 6.0) {
+                } else if a.playing && !b.playing && !b.loading && a.remaining_secs <= (trans as f64 + 6.0) {
                     if let Some(path) = self.pop_next_track(played) {
                         actions.push(AutomixAction::LoadNext {
                             deck: DeckId::B,
@@ -145,7 +156,7 @@ impl AutomixEngine {
                             next: DeckId::B,
                         };
                     }
-                } else if b.playing && !a.playing && b.remaining_secs <= (trans as f64 + 6.0) {
+                } else if b.playing && !a.playing && !a.loading && b.remaining_secs <= (trans as f64 + 6.0) {
                     if let Some(path) = self.pop_next_track(played) {
                         actions.push(AutomixAction::LoadNext {
                             deck: DeckId::A,
@@ -163,7 +174,23 @@ impl AutomixEngine {
                 if s.loaded && !s.loading {
                     actions.push(AutomixAction::SetCrossfader(Self::xf_for_deck(deck)));
                     actions.push(AutomixAction::StartPlay(deck));
-                    self.phase = AutomixPhase::Idle;
+                    self.phase = AutomixPhase::Starting { from: None, to: deck, elapsed: 0.0 };
+                }
+            }
+            AutomixPhase::Starting { from, to, elapsed } => {
+                if Self::snap(to, a, b).playing {
+                    self.phase = match from {
+                        Some(from) => AutomixPhase::Crossfading { from, to, elapsed: 0.0 },
+                        None => AutomixPhase::Idle,
+                    };
+                    return self.tick(dt_secs, a, b, played);
+                }
+                let elapsed = elapsed + dt_secs.max(0.0);
+                if elapsed >= 3.0 {
+                    // Keep the outgoing deck audible if the new deck never starts.
+                    self.set_enabled(false);
+                } else {
+                    self.phase = AutomixPhase::Starting { from, to, elapsed };
                 }
             }
             AutomixPhase::Preloading { active, next } => {
@@ -178,21 +205,25 @@ impl AutomixEngine {
                 let act = Self::snap(active, a, b);
                 if act.remaining_secs <= trans as f64 || !act.playing {
                     actions.push(AutomixAction::StartPlay(next));
-                    self.phase = AutomixPhase::Crossfading {
-                        from: active,
+                    self.phase = AutomixPhase::Starting {
+                        from: Some(active),
                         to: next,
                         elapsed: 0.0,
                     };
                 }
             }
             AutomixPhase::Crossfading { from, to, elapsed } => {
+                if !Self::snap(to, a, b).playing {
+                    actions.push(AutomixAction::SetCrossfader(Self::xf_for_deck(from)));
+                    self.set_enabled(false);
+                    return actions;
+                }
                 let next_elapsed = elapsed + dt_secs.max(0.0);
                 let t = (next_elapsed / trans).clamp(0.0, 1.0);
                 let start_x = Self::xf_for_deck(from);
                 let end_x = Self::xf_for_deck(to);
                 actions.push(AutomixAction::SetCrossfader(start_x + (end_x - start_x) * t));
                 if next_elapsed >= trans {
-                    let _ = Self::other(to);
                     self.phase = AutomixPhase::Idle;
                 } else {
                     self.phase = AutomixPhase::Crossfading {
@@ -211,6 +242,47 @@ impl AutomixEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_moves_preserve_order_and_ignore_invalid_rows() {
+        let mut am = AutomixEngine::new();
+        for name in ["a", "b", "c"] { am.enqueue(name.into()); }
+        am.move_song(2, 0);
+        am.move_song(0, 99);
+        assert_eq!(am.queue, ["c", "a", "b"].map(PathBuf::from).to_vec());
+        let played = HashSet::from([PathBuf::from("c"), PathBuf::from("a")]);
+        assert_eq!(am.pop_next_track(&played), Some(PathBuf::from("b")));
+        assert!(am.queue.is_empty());
+    }
+
+    #[test]
+    fn no_crossfade_when_start_is_not_confirmed() {
+        let mut am = AutomixEngine::new();
+        am.set_enabled(true);
+        am.phase = AutomixPhase::Starting { from: Some(DeckId::A), to: DeckId::B, elapsed: 0.0 };
+        let idle = DeckSnapshot::default();
+        assert!(am.tick(3.1, idle, idle, &HashSet::new()).is_empty());
+        assert!(!am.enabled);
+    }
+
+    #[test]
+    fn failed_load_skips_stale_deck_and_tries_next_song() {
+        let mut am = AutomixEngine::new();
+        am.set_enabled(true);
+        let stale = DeckSnapshot { loaded: true, ..Default::default() };
+        let empty = DeckSnapshot::default();
+        for (active, target) in [(stale, DeckId::A), (DeckSnapshot {
+            playing: true, remaining_secs: 4.0, ..stale
+        }, DeckId::B)] {
+            am.phase = AutomixPhase::Idle;
+            am.queue = vec!["missing".into(), "valid".into()];
+            let played = HashSet::new();
+            let _ = am.tick(0.1, active, empty, &played);
+            am.load_failed(target);
+            assert_eq!(am.tick(0.1, active, stale, &played),
+                vec![AutomixAction::LoadNext { deck: target, path: "valid".into() }]);
+        }
+    }
 
     #[test]
     fn test_automix_queue_preload_and_crossfade() {
@@ -290,6 +362,9 @@ mod tests {
             vec![AutomixAction::StartPlay(DeckId::B)]
         );
 
+        // No movement until the audio callback actually starts the new deck.
+        assert!(am.tick(0.1, a_trans, b_loaded, &played).is_empty());
+        let b_loaded = DeckSnapshot { playing: true, ..b_loaded };
         // Advance half way (3 s of 6 s) -> crossfader ~ 0.0.
         let acts = am.tick(3.0, a_trans, b_loaded, &played);
         assert_eq!(acts, vec![AutomixAction::SetCrossfader(0.0)]);

@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 
 use symphonia::core::audio::SampleBuffer;
@@ -80,19 +80,19 @@ pub enum LoadStatus {
 
 /// Background worker that decodes one track at a time off the UI and audio threads.
 pub struct TrackLoader {
-    req_tx: Sender<(LoadTarget, PathBuf)>,
-    res_rx: Receiver<LoadStatus>,
+    req_tx: SyncSender<(LoadTarget, PathBuf, u64)>,
+    res_rx: Receiver<(u64, LoadStatus)>,
 }
 
 impl TrackLoader {
     pub fn new() -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<(LoadTarget, PathBuf)>();
-        let (res_tx, res_rx) = mpsc::channel::<LoadStatus>();
+        let (req_tx, req_rx) = mpsc::sync_channel::<(LoadTarget, PathBuf, u64)>(16);
+        let (res_tx, res_rx) = mpsc::sync_channel::<(u64, LoadStatus)>(2);
 
         let _ = std::thread::Builder::new()
             .name("track-loader".to_string())
             .spawn(move || {
-                while let Ok((target, path)) = req_rx.recv() {
+                while let Ok((target, path, generation)) = req_rx.recv() {
                     let status = match decode_track(&path) {
                         Ok(track) => LoadStatus::Loaded {
                             target,
@@ -118,7 +118,7 @@ impl TrackLoader {
                             }
                         }
                     };
-                    if res_tx.send(status).is_err() {
+                    if res_tx.send((generation, status)).is_err() {
                         break;
                     }
                 }
@@ -127,13 +127,13 @@ impl TrackLoader {
         Self { req_tx, res_rx }
     }
 
-    pub fn request_load(&self, target: LoadTarget, path: PathBuf) -> Result<(), String> {
+    pub fn request_load(&self, target: LoadTarget, path: PathBuf, generation: u64) -> Result<(), String> {
         self.req_tx
-            .send((target, path))
-            .map_err(|_| "Track loader thread is unavailable".to_string())
+            .try_send((target, path, generation))
+            .map_err(|_| "El cargador está ocupado o no está disponible".to_string())
     }
 
-    pub fn try_recv(&self) -> Option<LoadStatus> {
+    pub fn try_recv(&self) -> Option<(u64, LoadStatus)> {
         self.res_rx.try_recv().ok()
     }
 }
@@ -261,7 +261,7 @@ pub fn decode_track(path: &Path) -> Result<TrackData, String> {
         let sbuf = sample_buf.get_or_insert_with(|| {
             SampleBuffer::<i16>::new(decoded.capacity() as u64, spec)
         });
-        if sbuf.capacity() < decoded.capacity() {
+        if sbuf.capacity() < decoded.capacity().saturating_mul(channels) {
             *sbuf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
         }
         sbuf.copy_interleaved_ref(decoded);

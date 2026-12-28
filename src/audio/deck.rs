@@ -603,7 +603,6 @@ impl Deck {
         self.playing || self.cue_previewing
     }
 
-    #[cfg(test)]
     #[inline]
     pub fn is_playing(&self) -> bool {
         self.playing
@@ -636,7 +635,7 @@ impl Deck {
 
     /// Produces the next stereo frame on the real-time audio thread (zero allocs/locks/drops).
     #[inline]
-    pub fn next_frame_rt(&mut self, drop_chunk: &mut impl FnMut(Arc<[i16]>)) -> (f32, f32) {
+    pub fn next_frame_rt(&mut self, can_retire: bool, drop_chunk: &mut impl FnMut(Arc<[i16]>)) -> (f32, f32) {
         if self.brake_active {
             let dec = 1.0 / (0.75 * self.output_sample_rate);
             self.brake_factor = (self.brake_factor - dec).max(0.0);
@@ -654,8 +653,10 @@ impl Deck {
             .unwrap_or(120.0) as f64
             * (self.pitch_ratio + self.pitch_bend).max(0.5);
 
-        if let Some(src) = &mut self.source {
-            src.prepare_buffers(self.position, drop_chunk);
+        if can_retire {
+            if let Some(src) = &mut self.source {
+                src.prepare_buffers(self.position, drop_chunk);
+            }
         }
 
         let is_active = self.is_active();
@@ -751,7 +752,7 @@ impl Deck {
 
     #[cfg(test)]
     pub fn next_frame(&mut self) -> (f32, f32) {
-        self.next_frame_rt(&mut |_| {})
+        self.next_frame_rt(true, &mut |_| {})
     }
 }
 

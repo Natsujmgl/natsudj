@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread;
 
@@ -76,10 +76,26 @@ fn find_pair_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-/// Searches standard cache and sibling locations for pre-separated `(vocals, instrumental)` stems.
+/// Keep different recordings with the same filename in separate cache directories.
+fn cache_key(path: &Path, len: u64, modified: std::time::SystemTime) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut key);
+    len.hash(&mut key);
+    modified.hash(&mut key);
+    format!("v2-{:016x}", key.finish())
+}
+
+fn track_cache_dir(path: &Path) -> Option<PathBuf> {
+    let canonical = path.canonicalize().ok()?;
+    let meta = canonical.metadata().ok()?;
+    let key = cache_key(&canonical, meta.len(), meta.modified().ok()?);
+    Some(stems_cache_dir().join(key))
+}
+
 pub fn find_cached_stems(track_path: &Path) -> Option<(PathBuf, PathBuf)> {
     let stem = track_path.file_stem()?.to_str()?;
-    let cache = stems_cache_dir();
+    let cache = track_cache_dir(track_path)?;
 
     if let Some(pair) = find_pair_in_dir(&cache.join(stem)) {
         return Some(pair);
@@ -126,8 +142,8 @@ pub fn load_stem_pair(
     }
 
     let needed = total_frames * 2;
-    let vocals: Arc<[i16]> = Arc::from(&v_track.samples[..needed]);
-    let instrumental: Arc<[i16]> = Arc::from(&i_track.samples[..needed]);
+    let vocals: Arc<[i16]> = v_track.samples;
+    let instrumental: Arc<[i16]> = i_track.samples;
 
     let mut mix = Vec::with_capacity(needed);
     for idx in 0..needed {
@@ -224,8 +240,8 @@ fn run_demucs(track_path: &Path, cache_dir: &Path) -> Result<(), String> {
 
 /// Background worker that loads cached stems or runs Demucs on demand off the UI/RT threads.
 pub struct StemSeparatorWorker {
-    req_tx: Sender<StemRequest>,
-    res_rx: Receiver<StemJobStatus>,
+    req_tx: SyncSender<(u64, StemRequest)>,
+    res_rx: Receiver<(u64, StemJobStatus)>,
 }
 
 impl Default for StemSeparatorWorker {
@@ -236,13 +252,13 @@ impl Default for StemSeparatorWorker {
 
 impl StemSeparatorWorker {
     pub fn new() -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<StemRequest>();
-        let (res_tx, res_rx) = mpsc::channel::<StemJobStatus>();
+        let (req_tx, req_rx) = mpsc::sync_channel::<(u64, StemRequest)>(2);
+        let (res_tx, res_rx) = mpsc::sync_channel::<(u64, StemJobStatus)>(1);
 
         let _ = thread::Builder::new()
             .name("stem-separator".to_string())
             .spawn(move || {
-                while let Ok(req) = req_rx.recv() {
+                while let Ok((generation, req)) = req_rx.recv() {
                     let status = match req {
                         StemRequest::ManualPair {
                             deck,
@@ -271,8 +287,10 @@ impl StemSeparatorWorker {
                                     Err(message) => StemJobStatus::Error { deck, message },
                                 }
                             } else {
-                                let cache_dir = stems_cache_dir();
-                                match run_demucs(&track_path, &cache_dir) {
+                                let result = track_cache_dir(&track_path)
+                                    .ok_or_else(|| "No se pudo identificar el archivo original".to_string())
+                                    .and_then(|dir| run_demucs(&track_path, &dir));
+                                match result {
                                     Ok(()) => match find_cached_stems(&track_path) {
                                         Some((v, i)) => {
                                             match load_stem_pair(&v, &i, &track_path, bpm) {
@@ -297,7 +315,7 @@ impl StemSeparatorWorker {
                             }
                         }
                     };
-                    if res_tx.send(status).is_err() {
+                    if res_tx.send((generation, status)).is_err() {
                         break;
                     }
                 }
@@ -306,12 +324,12 @@ impl StemSeparatorWorker {
         Self { req_tx, res_rx }
     }
 
-    pub fn request_auto(&self, deck: DeckId, track_path: PathBuf, bpm: Option<f32>) {
-        let _ = self.req_tx.send(StemRequest::Auto {
+    pub fn request_auto(&self, deck: DeckId, track_path: PathBuf, bpm: Option<f32>, generation: u64) -> bool {
+        self.req_tx.try_send((generation, StemRequest::Auto {
             deck,
             track_path,
             bpm,
-        });
+        })).is_ok()
     }
 
     pub fn request_manual_pair(
@@ -321,17 +339,34 @@ impl StemSeparatorWorker {
         inst_path: PathBuf,
         orig_path: PathBuf,
         bpm: Option<f32>,
-    ) {
-        let _ = self.req_tx.send(StemRequest::ManualPair {
+        generation: u64,
+    ) -> bool {
+        self.req_tx.try_send((generation, StemRequest::ManualPair {
             deck,
             vocals_path,
             inst_path,
             orig_path,
             bpm,
-        });
+        })).is_ok()
     }
 
-    pub fn try_recv(&self) -> Option<StemJobStatus> {
+    pub fn try_recv(&self) -> Option<(u64, StemJobStatus)> {
         self.res_rx.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_distinguishes_same_name_and_replaced_tracks() {
+        let a = Path::new("set-a/intro.wav");
+        let b = Path::new("set-b/intro.wav");
+        let time = std::time::UNIX_EPOCH;
+        let key = cache_key(a, 100, time);
+        assert_ne!(key, cache_key(b, 100, time));
+        assert_ne!(key, cache_key(a, 101, time));
+        assert_ne!(key, cache_key(a, 100, time + std::time::Duration::from_secs(1)));
     }
 }
