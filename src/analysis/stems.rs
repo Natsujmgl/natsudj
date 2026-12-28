@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread;
 
@@ -126,8 +126,8 @@ pub fn load_stem_pair(
     }
 
     let needed = total_frames * 2;
-    let vocals: Arc<[i16]> = Arc::from(&v_track.samples[..needed]);
-    let instrumental: Arc<[i16]> = Arc::from(&i_track.samples[..needed]);
+    let vocals: Arc<[i16]> = v_track.samples;
+    let instrumental: Arc<[i16]> = i_track.samples;
 
     let mut mix = Vec::with_capacity(needed);
     for idx in 0..needed {
@@ -224,8 +224,8 @@ fn run_demucs(track_path: &Path, cache_dir: &Path) -> Result<(), String> {
 
 /// Background worker that loads cached stems or runs Demucs on demand off the UI/RT threads.
 pub struct StemSeparatorWorker {
-    req_tx: Sender<StemRequest>,
-    res_rx: Receiver<StemJobStatus>,
+    req_tx: SyncSender<(u64, StemRequest)>,
+    res_rx: Receiver<(u64, StemJobStatus)>,
 }
 
 impl Default for StemSeparatorWorker {
@@ -236,13 +236,13 @@ impl Default for StemSeparatorWorker {
 
 impl StemSeparatorWorker {
     pub fn new() -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<StemRequest>();
-        let (res_tx, res_rx) = mpsc::channel::<StemJobStatus>();
+        let (req_tx, req_rx) = mpsc::sync_channel::<(u64, StemRequest)>(2);
+        let (res_tx, res_rx) = mpsc::sync_channel::<(u64, StemJobStatus)>(1);
 
         let _ = thread::Builder::new()
             .name("stem-separator".to_string())
             .spawn(move || {
-                while let Ok(req) = req_rx.recv() {
+                while let Ok((generation, req)) = req_rx.recv() {
                     let status = match req {
                         StemRequest::ManualPair {
                             deck,
@@ -297,7 +297,7 @@ impl StemSeparatorWorker {
                             }
                         }
                     };
-                    if res_tx.send(status).is_err() {
+                    if res_tx.send((generation, status)).is_err() {
                         break;
                     }
                 }
@@ -306,12 +306,12 @@ impl StemSeparatorWorker {
         Self { req_tx, res_rx }
     }
 
-    pub fn request_auto(&self, deck: DeckId, track_path: PathBuf, bpm: Option<f32>) {
-        let _ = self.req_tx.send(StemRequest::Auto {
+    pub fn request_auto(&self, deck: DeckId, track_path: PathBuf, bpm: Option<f32>, generation: u64) -> bool {
+        self.req_tx.try_send((generation, StemRequest::Auto {
             deck,
             track_path,
             bpm,
-        });
+        })).is_ok()
     }
 
     pub fn request_manual_pair(
@@ -321,17 +321,18 @@ impl StemSeparatorWorker {
         inst_path: PathBuf,
         orig_path: PathBuf,
         bpm: Option<f32>,
-    ) {
-        let _ = self.req_tx.send(StemRequest::ManualPair {
+        generation: u64,
+    ) -> bool {
+        self.req_tx.try_send((generation, StemRequest::ManualPair {
             deck,
             vocals_path,
             inst_path,
             orig_path,
             bpm,
-        });
+        })).is_ok()
     }
 
-    pub fn try_recv(&self) -> Option<StemJobStatus> {
+    pub fn try_recv(&self) -> Option<(u64, StemJobStatus)> {
         self.res_rx.try_recv().ok()
     }
 }

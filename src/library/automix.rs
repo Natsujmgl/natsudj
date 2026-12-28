@@ -62,6 +62,19 @@ impl AutomixEngine {
         }
     }
 
+    /// A failed replacement may leave the previous track loaded on this deck.
+    /// Never use that stale track to satisfy a pending Automix request.
+    pub fn load_failed(&mut self, deck: DeckId) {
+        match self.phase {
+            AutomixPhase::WaitingInitialLoad(target)
+            | AutomixPhase::Preloading { next: target, .. }
+            | AutomixPhase::ReadyToMix { next: target, .. } if target == deck => {
+                self.phase = AutomixPhase::Idle;
+            }
+            _ => {}
+        }
+    }
+
     pub fn enqueue(&mut self, path: PathBuf) {
         self.queue.push(path);
     }
@@ -211,6 +224,25 @@ impl AutomixEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_load_skips_stale_deck_and_tries_next_song() {
+        let mut am = AutomixEngine::new();
+        am.set_enabled(true);
+        let stale = DeckSnapshot { loaded: true, ..Default::default() };
+        let empty = DeckSnapshot::default();
+        for (active, target) in [(stale, DeckId::A), (DeckSnapshot {
+            playing: true, remaining_secs: 4.0, ..stale
+        }, DeckId::B)] {
+            am.phase = AutomixPhase::Idle;
+            am.queue = vec!["missing".into(), "valid".into()];
+            let played = HashSet::new();
+            let _ = am.tick(0.1, active, empty, &played);
+            am.load_failed(target);
+            assert_eq!(am.tick(0.1, active, stale, &played),
+                vec![AutomixAction::LoadNext { deck: target, path: "valid".into() }]);
+        }
+    }
 
     #[test]
     fn test_automix_queue_preload_and_crossfade() {

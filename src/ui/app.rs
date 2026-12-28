@@ -493,6 +493,7 @@ impl ShortcutMap {
 }
 
 struct DeckUiState {
+    generation: u64,
     track: Option<Arc<TrackData>>,
     stream_meta: Option<StreamMetadata>,
     loading: bool,
@@ -523,11 +524,18 @@ struct DeckUiState {
     bend_pos_held: bool,
 }
 
+impl DeckUiState {
+    fn accepts_stems(&self, generation: u64) -> bool {
+        self.generation == generation && !self.loading && self.stems_loading
+    }
+}
+
 impl Default for DeckUiState {
     fn default() -> Self {
         Self {
             track: None,
             stream_meta: None,
+            generation: 0,
             loading: false,
             error: None,
             pitch_pct: 0.0,
@@ -622,7 +630,7 @@ impl DjApp {
         for (slot, maybe_path) in cfg.sampler_paths.iter().enumerate() {
             if let Some(path) = maybe_path {
                 if path.is_file() {
-                    let _ = loader.request_load(LoadTarget::SamplerPad(slot), path.clone());
+                    let _ = loader.request_load(LoadTarget::SamplerPad(slot), path.clone(), 0);
                 }
             }
         }
@@ -703,9 +711,13 @@ impl DjApp {
     }
 
     fn request_load_target(&mut self, target: LoadTarget, path: PathBuf) {
+        let mut generation = 0;
         match target {
             LoadTarget::Deck(deck) => {
                 let state = self.deck_state_mut(deck);
+                state.generation = state.generation.wrapping_add(1);
+                generation = state.generation;
+                state.stems_loading = false;
                 state.loading = true;
                 state.error = None;
             }
@@ -716,11 +728,9 @@ impl DjApp {
                 }
             }
         }
-        if let Err(err) = self.loader.request_load(target, path) {
+        if let Err(err) = self.loader.request_load(target, path, generation) {
             if let LoadTarget::Deck(deck) = target {
-                let state = self.deck_state_mut(deck);
-                state.loading = false;
-                state.error = Some(err);
+                self.load_failed(deck, err);
             }
         }
     }
@@ -810,11 +820,31 @@ impl DjApp {
         }
     }
 
+    fn load_failed(&mut self, deck: DeckId, message: String) {
+        self.automix.load_failed(deck);
+        let state = self.deck_state_mut(deck);
+        state.loading = false;
+        state.error = Some(message);
+    }
+
     fn poll_loader(&mut self) {
-        while let Some(status) = self.loader.try_recv() {
+        while let Some((generation, status)) = self.loader.try_recv() {
+            let target = match &status {
+                LoadStatus::Loaded { target, .. } | LoadStatus::Error { target, .. } => *target,
+                LoadStatus::LoadedStream { deck, .. } => LoadTarget::Deck(*deck),
+            };
+            if let LoadTarget::Deck(deck) = target {
+                if self.deck_state_mut(deck).generation != generation {
+                    continue;
+                }
+            }
             match status {
                 LoadStatus::Loaded { target, track } => match target {
                     LoadTarget::Deck(deck) => {
+                        if !self.engine.send(AudioCommand::LoadTrack { deck, track: Arc::clone(&track) }) {
+                            self.load_failed(deck, "No se pudo enviar la pista al motor".into());
+                            continue;
+                        }
                         let track_path = track.path.clone();
                         let detected_bpm = track.bpm;
                         let saved_rec = self.db.as_ref().and_then(|d| d.get_track(&track_path));
@@ -832,7 +862,6 @@ impl DjApp {
                         state.stems_error = None;
                         state.loading = false;
                         state.error = None;
-                        let _ = self.engine.send(AudioCommand::LoadTrack { deck, track });
                         if let Some(rec) = saved_rec {
                             let _ = self.engine.send(AudioCommand::RestoreCues {
                                 deck,
@@ -849,18 +878,21 @@ impl DjApp {
                     }
                 },
                 LoadStatus::LoadedStream { deck, stream, meta } => {
+                    if !self.engine.send(AudioCommand::LoadStream { deck, stream }) {
+                        self.load_failed(deck, "No se pudo enviar la pista al motor".into());
+                        continue;
+                    }
                     let state = self.deck_state_mut(deck);
                     state.track = None;
                     state.stream_meta = Some(meta);
+                    state.ai_stems_active = false;
+                    state.stems_error = None;
                     state.loading = false;
                     state.error = None;
-                    let _ = self.engine.send(AudioCommand::LoadStream { deck, stream });
                 }
                 LoadStatus::Error { target, message } => {
                     if let LoadTarget::Deck(deck) = target {
-                        let state = self.deck_state_mut(deck);
-                        state.loading = false;
-                        state.error = Some(message);
+                        self.load_failed(deck, message);
                     }
                 }
             }
@@ -868,14 +900,28 @@ impl DjApp {
     }
 
     fn poll_stems(&mut self) {
-        while let Some(status) = self.stem_worker.try_recv() {
+        while let Some((generation, status)) = self.stem_worker.try_recv() {
+            let deck = match &status {
+                StemJobStatus::Ready { deck, .. } | StemJobStatus::Error { deck, .. } => *deck,
+            };
+            let state = self.deck_state_mut(deck);
+            if !state.accepts_stems(generation) {
+                continue;
+            }
             match status {
                 StemJobStatus::Ready { deck, stems } => {
                     let state = self.deck_state_mut(deck);
                     state.stems_loading = false;
+                    if state.track.as_ref().map(|t| &t.path) != Some(&stems.path) {
+                        continue;
+                    }
+                    if !self.engine.send(AudioCommand::LoadStems { deck, stems }) {
+                        self.deck_state_mut(deck).stems_error = Some("Motor ocupado".into());
+                        continue;
+                    }
+                    let state = self.deck_state_mut(deck);
                     state.ai_stems_active = true;
                     state.stems_error = None;
-                    let _ = self.engine.send(AudioCommand::LoadStems { deck, stems });
                 }
                 StemJobStatus::Error { deck, message } => {
                     let state = self.deck_state_mut(deck);
@@ -1021,7 +1067,9 @@ impl DjApp {
                     self.request_load_target(LoadTarget::Deck(deck), path);
                 }
                 AutomixAction::StartPlay(deck) => {
-                    let _ = self.engine.send(AudioCommand::TogglePlay(deck));
+                    if !self.engine.send(AudioCommand::StartPlay(deck)) {
+                        self.automix.set_enabled(false);
+                    }
                 }
                 AutomixAction::SetCrossfader(x) => {
                     self.crossfader = x.clamp(-1.0, 1.0);
@@ -1350,7 +1398,11 @@ impl DjApp {
                     );
                     ui.separator();
 
-                    let (audio_status, status_color) = if info.active {
+                    let (audio_status, status_color) = if self.engine.overloaded {
+                        ("Motor saturado: verificá los controles".to_owned(), Color32::LIGHT_RED)
+                    } else if info.active && info.status_message.is_some() {
+                        ("Revisá la salida de audio".to_owned(), Color32::LIGHT_RED)
+                    } else if info.active {
                         (
                             format!("{} | {} Hz | {} canales", info.name, info.sample_rate, info.channels),
                             Color32::from_rgb(160, 210, 165),
@@ -2745,14 +2797,16 @@ impl DjApp {
                         .on_hover_text(
                             "Clic: separar voz y base con IA. Clic derecho: elegir archivos separados.",
                         );
-                    if stems_resp.clicked() && !state.stems_loading {
+                    if stems_resp.clicked() && !state.stems_loading && !state.loading {
                         if let Some(track) = &state.track {
                             state.stems_loading = true;
                             state.stems_error = None;
-                            self.stem_worker
-                                .request_auto(deck, track.path.clone(), track.bpm);
+                            if !self.stem_worker.request_auto(deck, track.path.clone(), track.bpm, state.generation) {
+                                state.stems_loading = false;
+                                state.stems_error = Some("Separador ocupado o no disponible".into());
+                            }
                         }
-                    } else if stems_resp.secondary_clicked() && !state.stems_loading {
+                    } else if stems_resp.secondary_clicked() && !state.stems_loading && !state.loading {
                         if let Some(track) = &state.track {
                             if let Some(v_path) = rfd::FileDialog::new()
                                 .set_title("Seleccionar archivo de voz")
@@ -2768,13 +2822,17 @@ impl DjApp {
                                 {
                                     state.stems_loading = true;
                                     state.stems_error = None;
-                                    self.stem_worker.request_manual_pair(
+                                    if !self.stem_worker.request_manual_pair(
                                         deck,
                                         v_path,
                                         i_path,
                                         track.path.clone(),
                                         track.bpm,
-                                    );
+                                        state.generation,
+                                    ) {
+                                        state.stems_loading = false;
+                                        state.stems_error = Some("Separador ocupado o no disponible".into());
+                                    }
                                 }
                             }
                         }
@@ -3969,6 +4027,15 @@ impl eframe::App for DjApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stems_must_belong_to_the_current_load_even_when_reopening_the_same_file() {
+        let mut state = DeckUiState { generation: 2, stems_loading: true, ..Default::default() };
+        assert!(!state.accepts_stems(1));
+        assert!(state.accepts_stems(2));
+        state.loading = true;
+        assert!(!state.accepts_stems(2));
+    }
 
     #[test]
     fn primary_icons_render_with_bundled_fonts_and_fall_back_to_text() {

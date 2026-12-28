@@ -17,10 +17,13 @@ use symphonia::core::probe::Hint;
 /// ~10 seconds of stereo `i16` PCM per chunk (~1.7 MB at 44.1 kHz).
 pub const STREAM_CHUNK_FRAMES: usize = 44_100 * 10;
 const CHUNK_QUEUE_CAP: usize = 4;
+/// Current, lookahead and one snapshot of the decoder queue.
+pub const MAX_RETIRED_CHUNKS: usize = 2 + CHUNK_QUEUE_CAP;
 const SEEK_QUEUE_CAP: usize = 8;
 
 /// Decoded interleaved stereo chunk delivered by the streaming decoder thread.
 pub struct StreamChunk {
+    generation: u64,
     pub start_frame: usize,
     pub samples: Arc<[i16]>,
     pub frames: usize,
@@ -40,7 +43,9 @@ pub struct StreamMetadata {
 pub struct StreamingTrack {
     meta: StreamMetadata,
     chunk_rx: Consumer<StreamChunk>,
-    seek_tx: Producer<usize>,
+    seek_tx: Producer<(u64, usize)>,
+    generation: u64,
+    pending_seek: Option<usize>,
     stop_flag: Arc<AtomicBool>,
     current: Option<StreamChunk>,
     next: Option<StreamChunk>,
@@ -185,7 +190,7 @@ enum PacketResult {
 fn push_chunk_wait(
     chunk_tx: &mut Producer<StreamChunk>,
     stop_flag: &AtomicBool,
-    seek_rx: &Consumer<usize>,
+    seek_rx: &Consumer<(u64, usize)>,
     chunk: StreamChunk,
 ) -> bool {
     let mut pending = Some(chunk);
@@ -224,7 +229,7 @@ impl StreamingTrack {
         };
 
         let (mut chunk_tx, chunk_rx) = RingBuffer::<StreamChunk>::new(CHUNK_QUEUE_CAP);
-        let (seek_tx, mut seek_rx) = RingBuffer::<usize>::new(SEEK_QUEUE_CAP);
+        let (seek_tx, mut seek_rx) = RingBuffer::<(u64, usize)>::new(SEEK_QUEUE_CAP);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop_flag);
         let stream_path = path.to_path_buf();
@@ -236,14 +241,16 @@ impl StreamingTrack {
                 let mut pcm: Vec<i16> = Vec::with_capacity(STREAM_CHUNK_FRAMES * 2);
                 let mut chunk_start_frame = 0usize;
                 let mut at_eof = false;
+                let mut generation = 0;
 
                 while !thread_stop.load(Ordering::Relaxed) {
                     // Drain any queued seeks and jump to the latest requested frame.
-                    let mut latest_seek: Option<usize> = None;
+                    let mut latest_seek = None;
                     while let Ok(target) = seek_rx.pop() {
                         latest_seek = Some(target);
                     }
-                    if let Some(target_frame) = latest_seek {
+                    if let Some((id, target_frame)) = latest_seek {
+                        generation = id;
                         pcm.clear();
                         at_eof = false;
                         chunk_start_frame = target_frame;
@@ -308,6 +315,7 @@ impl StreamingTrack {
                     if frames > 0 && (frames >= STREAM_CHUNK_FRAMES || need_flush) {
                         let out_vec = std::mem::take(&mut pcm);
                         let chunk = StreamChunk {
+                            generation,
                             start_frame: chunk_start_frame,
                             samples: Arc::from(out_vec),
                             frames,
@@ -324,6 +332,8 @@ impl StreamingTrack {
             meta: meta.clone(),
             chunk_rx,
             seek_tx,
+            generation: 0,
+            pending_seek: None,
             stop_flag,
             current: None,
             next: None,
@@ -344,27 +354,38 @@ impl StreamingTrack {
 
     /// RT-safe buffer rotation: pulls decoded chunks and retires old ones via `drop_chunk`.
     pub fn prepare_buffers(&mut self, pos_frame: f64, drop_chunk: &mut impl FnMut(Arc<[i16]>)) {
+        if let Some(target) = self.pending_seek {
+            self.request_seek(target, drop_chunk);
+            return;
+        }
+        // A decoder can publish an old chunk between flushing and seeking.
+        let id = self.generation;
+        let mut take_chunk = || {
+            let chunk = self.chunk_rx.pop().ok()?;
+            if chunk.generation == id {
+                Some(chunk)
+            } else {
+                drop_chunk(chunk.samples);
+                None
+            }
+        };
         let pos = pos_frame.max(0.0) as usize;
 
         if self.current.is_none() {
-            self.current = self.chunk_rx.pop().ok();
+            self.current = take_chunk();
         }
         if self.next.is_none() {
-            self.next = self.chunk_rx.pop().ok();
+            self.next = take_chunk();
         }
 
         // Advance current -> next when playback leaves the current chunk.
-        while let Some(cur) = &self.current {
+        if let Some(cur) = &self.current {
             if pos >= cur.start_frame + cur.frames {
                 if let Some(old) = self.current.take() {
                     drop_chunk(old.samples);
                 }
                 self.current = self.next.take();
-                if self.next.is_none() {
-                    self.next = self.chunk_rx.pop().ok();
-                }
-            } else {
-                break;
+                // Refill lookahead on the next frame, keeping this pass bounded.
             }
         }
     }
@@ -395,10 +416,12 @@ impl StreamingTrack {
         if let Some(old) = self.next.take() {
             drop_chunk(old.samples);
         }
-        while let Ok(stale) = self.chunk_rx.pop() {
+        for _ in 0..CHUNK_QUEUE_CAP {
+            let Ok(stale) = self.chunk_rx.pop() else { break };
             drop_chunk(stale.samples);
         }
-        let _ = self.seek_tx.push(frame);
+        self.generation = self.generation.wrapping_add(1);
+        self.pending_seek = self.seek_tx.push((self.generation, frame)).is_err().then_some(frame);
     }
 }
 

@@ -105,8 +105,13 @@ impl MasterRecorder {
         // Drain any stale samples before starting a fresh take.
         while rx.pop().is_ok() {}
 
-        let file = File::create(&path)
-            .map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
+        let file = match File::create(&path) {
+            Ok(file) => file,
+            Err(err) => {
+                self.rx = Some(rx);
+                return Err(format!("Failed to create {}: {err}", path.display()));
+            }
+        };
         let mut writer = BufWriter::new(file);
         if let Err(err) = write_wav_header(&mut writer, self.sample_rate, 0) {
             self.rx = Some(rx);
@@ -242,6 +247,8 @@ mod tests {
         let fs = 48_000u32;
 
         let (mut tap, mut rec) = MasterRecorder::new_pair(fs);
+        // Opening a directory as a file fails. A retry must still work.
+        assert!(rec.start(std::env::temp_dir()).is_err());
         assert!(rec.start(path1.clone()).is_ok());
         assert!(rec.is_recording());
 
