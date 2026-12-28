@@ -147,6 +147,8 @@ pub enum AudioCommand {
 #[derive(Debug)]
 pub struct SharedTelemetry {
     stream_error: AtomicBool,
+    disconnected: AtomicBool,
+    transport: [AtomicBool; 2],
     pos_a: AtomicU64,
     pos_b: AtomicU64,
     cue_a: AtomicU64,
@@ -171,6 +173,8 @@ impl Default for SharedTelemetry {
         let nan_bits = f64::NAN.to_bits();
         Self {
             stream_error: AtomicBool::new(false),
+            disconnected: AtomicBool::new(false),
+            transport: std::array::from_fn(|_| AtomicBool::new(false)),
             pos_a: AtomicU64::new(0),
             pos_b: AtomicU64::new(0),
             cue_a: AtomicU64::new(0),
@@ -207,6 +211,11 @@ impl SharedTelemetry {
             DeckId::B => self.cue_b.load(Ordering::Relaxed),
         };
         f64::from_bits(bits)
+    }
+
+    /// Playing excludes momentary CUE preview.
+    pub fn is_playing(&self, deck: DeckId) -> bool {
+        self.transport[deck as usize].load(Ordering::Relaxed)
     }
 
     pub fn is_active(&self, deck: DeckId) -> bool {
@@ -270,6 +279,8 @@ impl SharedTelemetry {
             .store(deck_a.cue_point().to_bits(), Ordering::Relaxed);
         self.cue_b
             .store(deck_b.cue_point().to_bits(), Ordering::Relaxed);
+        self.transport[DeckId::A as usize].store(deck_a.is_playing(), Ordering::Relaxed);
+        self.transport[DeckId::B as usize].store(deck_b.is_playing(), Ordering::Relaxed);
         self.playing_a
             .store(deck_a.is_active(), Ordering::Relaxed);
         self.playing_b
@@ -742,7 +753,10 @@ impl AudioEngine {
         rt_state.sampler.set_output_sample_rate(sample_rate as f64);
 
         let errors = Arc::clone(&rt_state.telemetry);
-        let err_fn = move |_err: cpal::StreamError| {
+        let err_fn = move |err: cpal::StreamError| {
+            if matches!(err, cpal::StreamError::DeviceNotAvailable) {
+                errors.disconnected.store(true, Ordering::Release);
+            }
             errors.stream_error.store(true, Ordering::Relaxed);
         };
 
@@ -801,6 +815,9 @@ impl AudioEngine {
 
     /// Drops any replaced audio sources or streaming chunk buffers on the UI thread.
     pub fn collect_garbage(&mut self) {
+        if self.telemetry.disconnected.swap(false, Ordering::Acquire) {
+            self.device_info.active = false;
+        }
         if self.telemetry.stream_error.swap(false, Ordering::Relaxed) {
             self.device_info.status_message = Some("Error de salida. Revisá el dispositivo de audio.".into());
         }

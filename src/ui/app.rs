@@ -494,6 +494,7 @@ impl ShortcutMap {
 
 struct DeckUiState {
     generation: u64,
+    counted: bool,
     track: Option<Arc<TrackData>>,
     stream_meta: Option<StreamMetadata>,
     loading: bool,
@@ -525,6 +526,11 @@ struct DeckUiState {
 }
 
 impl DeckUiState {
+    fn path(&self) -> Option<&PathBuf> {
+        self.track.as_ref().map(|t| &t.path)
+            .or_else(|| self.stream_meta.as_ref().map(|m| &m.path))
+    }
+
     fn accepts_stems(&self, generation: u64) -> bool {
         self.generation == generation && !self.loading && self.stems_loading
     }
@@ -536,6 +542,7 @@ impl Default for DeckUiState {
             track: None,
             stream_meta: None,
             generation: 0,
+            counted: false,
             loading: false,
             error: None,
             pitch_pct: 0.0,
@@ -604,6 +611,7 @@ pub struct DjApp {
     rejected_drops: usize,
     last_frame_time: Instant,
     last_config_error: Option<String>,
+    retry_audio_at: Instant,
 }
 
 impl DjApp {
@@ -685,6 +693,7 @@ impl DjApp {
             rejected_drops: 0,
             last_frame_time: Instant::now(),
             last_config_error: None,
+            retry_audio_at: Instant::now() + Duration::from_secs(5),
         }
     }
 
@@ -710,10 +719,53 @@ impl DjApp {
         }
     }
 
+    fn reconnect_audio(&mut self) {
+        self.retry_audio_at = Instant::now() + Duration::from_secs(5);
+        if self.engine.is_recording() {
+            return;
+        }
+        let mut replacement = AudioEngine::new();
+        if !replacement.device_info().active {
+            return;
+        }
+        // Restore the physical routing before any track can play. Never
+        // autoplay through a newly selected default device.
+        self.automix.set_enabled(false);
+        let _ = replacement.send(AudioCommand::SetRoutingMode(self.routing_mode));
+        let _ = replacement.send(AudioCommand::SetCueMix(self.cue_mix));
+        let _ = replacement.send(AudioCommand::SetCrossfader(self.crossfader));
+        let _ = replacement.send(AudioCommand::SetCrossfaderCurve(self.crossfader_curve));
+        let _ = replacement.send(AudioCommand::SetAutoGain(self.auto_gain_enabled));
+        let _ = replacement.send(AudioCommand::SetMasterGain(self.master_gain));
+        let _ = replacement.send(AudioCommand::SamplerSetVolume(self.sampler_volume));
+        for (slot, track) in builtin_starter_pads() {
+            let _ = replacement.send(AudioCommand::SamplerLoad { slot, track });
+        }
+        self.engine = replacement;
+        for (slot, path) in self.sampler_paths.iter().enumerate() {
+            if let Some(path) = path {
+                let _ = self.loader.request_load(LoadTarget::SamplerPad(slot), path.clone(), 0);
+            }
+        }
+        for deck in [DeckId::A, DeckId::B] {
+            let state = self.deck_state_mut(deck);
+            let path = state.path().cloned();
+            let generation = state.generation.wrapping_add(1);
+            *state = DeckUiState { generation, ..Default::default() };
+            if let Some(path) = path {
+                self.request_load_target(LoadTarget::Deck(deck), path);
+            }
+        }
+    }
+
     fn request_load_target(&mut self, target: LoadTarget, path: PathBuf) {
         let mut generation = 0;
         match target {
             LoadTarget::Deck(deck) => {
+                if self.engine.telemetry().is_active(deck) {
+                    self.load_failed(deck, "Pausá el plato antes de reemplazar el tema".into());
+                    return;
+                }
                 let state = self.deck_state_mut(deck);
                 state.generation = state.generation.wrapping_add(1);
                 generation = state.generation;
@@ -721,12 +773,7 @@ impl DjApp {
                 state.loading = true;
                 state.error = None;
             }
-            LoadTarget::SamplerPad(slot) => {
-                if slot < NUM_SAMPLER_PADS {
-                    self.sampler_paths[slot] = Some(path.clone());
-                    self.save_config();
-                }
-            }
+            LoadTarget::SamplerPad(_) => {}
         }
         if let Err(err) = self.loader.request_load(target, path, generation) {
             if let LoadTarget::Deck(deck) = target {
@@ -793,10 +840,10 @@ impl DjApp {
                         ui.label(format!("{} archivos pendientes", self.dropped_audio.len()));
                     }
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(!self.deck_a.loading, egui::Button::new("Cargar en plato A")).clicked() {
+                        if ui.add_enabled(!self.deck_a.loading && !self.engine.telemetry().is_active(DeckId::A), egui::Button::new("Cargar en plato A")).clicked() {
                             target = Some(DeckId::A);
                         }
-                        if ui.add_enabled(!self.deck_b.loading, egui::Button::new("Cargar en plato B")).clicked() {
+                        if ui.add_enabled(!self.deck_b.loading && !self.engine.telemetry().is_active(DeckId::B), egui::Button::new("Cargar en plato B")).clicked() {
                             target = Some(DeckId::B);
                         }
                         skip = ui.button("Omitir").clicked();
@@ -837,6 +884,10 @@ impl DjApp {
                 if self.deck_state_mut(deck).generation != generation {
                     continue;
                 }
+                if self.engine.telemetry().is_active(deck) {
+                    self.load_failed(deck, "Se conservó el tema que está sonando".into());
+                    continue;
+                }
             }
             match status {
                 LoadStatus::Loaded { target, track } => match target {
@@ -852,10 +903,10 @@ impl DjApp {
                             if let Some(bpm) = detected_bpm {
                                 db.upsert_bpm(&track_path, bpm);
                             }
-                            db.increment_play_count(&track_path);
                         }
                         let state = self.deck_state_mut(deck);
-                        state.track = Some(Arc::clone(&track));
+                        state.counted = false;
+                        state.track = Some(track);
                         state.stream_meta = None;
                         state.ai_stems_active = false;
                         state.stems_loading = false;
@@ -872,8 +923,15 @@ impl DjApp {
                     }
                     LoadTarget::SamplerPad(slot) => {
                         if slot < NUM_SAMPLER_PADS {
-                            self.sampler_labels[slot] = track.title.clone();
-                            let _ = self.engine.send(AudioCommand::SamplerLoad { slot, track });
+                            let path = track.path.clone();
+                            let label = track.title.clone();
+                            if self.engine.send(AudioCommand::SamplerLoad { slot, track }) {
+                                self.sampler_labels[slot] = label;
+                                if self.sampler_paths[slot].as_ref() != Some(&path) {
+                                    self.sampler_paths[slot] = Some(path);
+                                    self.save_config();
+                                }
+                            }
                         }
                     }
                 },
@@ -884,6 +942,7 @@ impl DjApp {
                     }
                     let state = self.deck_state_mut(deck);
                     state.track = None;
+                    state.counted = false;
                     state.stream_meta = Some(meta);
                     state.ai_stems_active = false;
                     state.stems_error = None;
@@ -1048,7 +1107,7 @@ impl DjApp {
         };
         let tel = self.engine.telemetry();
         let pos = tel.position(deck);
-        let playing = tel.is_active(deck);
+        let playing = tel.is_playing(deck);
         let (loaded, remaining_secs) = if let Some(track) = &state.track {
             let el = pos / track.sample_rate as f64;
             (true, (track.duration_secs - el).max(0.0))
@@ -1060,13 +1119,16 @@ impl DjApp {
         };
         DeckSnapshot {
             loaded,
-            loading: state.loading,
+            loading: state.loading || (tel.is_active(deck) && !playing),
             playing,
             remaining_secs,
         }
     }
 
     fn tick_automix(&mut self, dt_secs: f32) {
+        if !self.automix.enabled || !self.engine.device_info().active {
+            return;
+        }
         let snap_a = self.deck_snapshot(DeckId::A);
         let snap_b = self.deck_snapshot(DeckId::B);
         let actions = self
@@ -1432,6 +1494,13 @@ impl DjApp {
                     );
 
                     ui.separator();
+                    if (!info.active || info.status_message.is_some()) && ui
+                        .add_enabled(!self.engine.is_recording(), egui::Button::new("Reconectar audio"))
+                        .on_hover_text("Reabre la salida y recarga los platos en pausa desde el inicio. Se reinician los efectos y ajustes de cada plato.")
+                        .clicked()
+                    {
+                        self.reconnect_audio();
+                    }
                     let split_active = self.routing_mode == OutputRoutingMode::SplitMono;
                     let route_label = if split_active {
                         "Mono dividido"
@@ -2335,7 +2404,7 @@ impl DjApp {
                 });
 
                 if let Some(err) = &state.error {
-                    ui.label(egui::RichText::new("No se pudo cargar el tema").color(DECK_B_COLOR).size(11.0))
+                    ui.label(egui::RichText::new(err.as_str()).color(DECK_B_COLOR).size(11.0))
                         .on_hover_text(err);
                 }
 
@@ -3899,6 +3968,7 @@ impl DjApp {
         }
         let mut open = self.show_automix_window;
         let mut remove_idx = None;
+        let mut movement = None;
 
         egui::Window::new("Automix")
             .open(&mut open)
@@ -3950,10 +4020,17 @@ impl DjApp {
                                     .and_then(|n| n.to_str())
                                     .unwrap_or("track");
                                 ui.horizontal(|ui| {
-                                    ui.label(format!("{}. {name}", idx + 1));
-                                    if ui.button("x").clicked() {
+                                    if ui.add_enabled(idx > 0, egui::Button::new("Subir")).clicked() {
+                                        movement = Some((idx, idx.saturating_sub(1)));
+                                    }
+                                    if ui.add_enabled(idx + 1 < self.automix.queue.len(), egui::Button::new("Bajar")).clicked() {
+                                        movement = Some((idx, idx + 1));
+                                    }
+                                    if ui.button("Quitar").clicked() {
                                         remove_idx = Some(idx);
                                     }
+                                    ui.add(egui::Label::new(format!("{}. {name}", idx + 1)).truncate())
+                                        .on_hover_text(path.to_string_lossy());
                                 });
                             }
                         });
@@ -3962,6 +4039,8 @@ impl DjApp {
 
         if let Some(idx) = remove_idx {
             self.automix.remove(idx);
+        } else if let Some((from, to)) = movement {
+            self.automix.move_song(from, to);
         }
         self.show_automix_window = open;
     }
@@ -3994,6 +4073,18 @@ impl eframe::App for DjApp {
         self.last_frame_time = now;
 
         self.engine.collect_garbage();
+        if !self.engine.device_info().active {
+            self.automix.set_enabled(false);
+            if self.engine.is_recording() {
+                self.rec_status_msg = Some(match self.engine.stop_recording() {
+                    Ok(summary) => format!("Audio desconectado. Grabación guardada en {}", summary.path.display()),
+                    Err(err) => format!("Grabación interrumpida: {err}"),
+                });
+            }
+            if now >= self.retry_audio_at {
+                self.reconnect_audio();
+            }
+        }
         self.poll_loader();
         self.catalog.poll();
         self.poll_stems();
@@ -4005,18 +4096,16 @@ impl eframe::App for DjApp {
         let active_a = telemetry.is_active(DeckId::A);
         let active_b = telemetry.is_active(DeckId::B);
 
-        if active_a {
-            if let Some(track) = &self.deck_a.track {
-                self.library.mark_played(&track.path);
-            } else if let Some(meta) = &self.deck_a.stream_meta {
-                self.library.mark_played(&meta.path);
-            }
-        }
-        if active_b {
-            if let Some(track) = &self.deck_b.track {
-                self.library.mark_played(&track.path);
-            } else if let Some(meta) = &self.deck_b.stream_meta {
-                self.library.mark_played(&meta.path);
+        let connected = self.engine.device_info().active;
+        for (deck, state) in [(DeckId::A, &mut self.deck_a), (DeckId::B, &mut self.deck_b)] {
+            if connected && telemetry.is_playing(deck) && !state.counted {
+                if let Some(path) = state.path() {
+                    self.library.mark_played(path);
+                    if let Some(db) = &self.db {
+                        db.increment_play_count(path);
+                    }
+                    state.counted = true;
+                }
             }
         }
 
