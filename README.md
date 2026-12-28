@@ -38,6 +38,10 @@ Requiere [Rust](https://rustup.rs) (edition 2021).
 
 ### 2. Distribución portable
 
+Para bajar un binario precompilado, iniciá sesión en GitHub, abrí [Actions → Windows x64](https://github.com/Natsujmgl/natsudj/actions/workflows/windows.yml) y elegí una ejecución exitosa. En **Artifacts**, descargá **NatsuDJ-Windows-x64**, descomprimí el ZIP y ejecutá `rust-dj.exe`. El workflow prueba y compila para Windows x64; el artefacto está disponible durante 14 días y el ejecutable no tiene firma digital.
+
+Al achicar la ventana, los decks cambian de distribución y el mixer pasa debajo. Usá el desplazamiento vertical en la cabina para acceder a todos los controles y el horizontal en Jingles si no entran todos los pads.
+
 El binario generado en `target/release/` es autocontenido. Para usarlo en otra PC con el mismo sistema operativo, alcanza con copiar ese único archivo a una carpeta propia (por ejemplo `C:\NatsuDJ\rust-dj.exe`).
 
 Al ejecutarse, si la carpeta tiene permisos de escritura, guarda sus datos portables junto al ejecutable:
@@ -78,3 +82,7 @@ Dependencias directas de código abierto utilizadas:
 Todos los sonidos iniciales del sampler son sintetizados matemáticamente por código propio; el repositorio no incluye música ni archivos de audio con derechos de terceros.
 
 > **Aviso de marcas:** *VirtualDJ* es una marca registrada de Atomix Productions. Este proyecto es un desarrollo independiente de código abierto, sin afiliación ni respaldo de Atomix Productions; cualquier referencia responde exclusivamente a compatibilidad de lectura de metadatos (`database.xml`).
+
+### Arrastrar y soltar audio
+
+Arrastrá archivos MP3, WAV, FLAC, OGG, AAC o M4A desde el explorador a la ventana de RustDJ. Elegí **Deck A** o **Deck B** para cargar cada archivo; si soltás varios, se muestran uno por uno. No se inicia la reproducción automáticamente.
